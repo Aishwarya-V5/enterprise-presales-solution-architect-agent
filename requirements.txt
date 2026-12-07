@@ -43,3 +43,7 @@ structlog
 
 # Utilities
 orjson
+
+pwdlib[argon2]
+PyJWT
+email-validator

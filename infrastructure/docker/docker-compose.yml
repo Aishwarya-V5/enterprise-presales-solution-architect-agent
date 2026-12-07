@@ -26,8 +26,6 @@ services:
     restart: unless-stopped
     env_file:
       - ../../.env
-    environment:
-      DATABASE_URL: postgresql+psycopg://presales_app:${POSTGRES_PASSWORD}@db:5432/presales_agent
     ports:
       - "8000:8000"
     volumes:
