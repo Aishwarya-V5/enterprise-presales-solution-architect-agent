@@ -1,0 +1,40 @@
+
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    container_name: enterprise-presales-agent-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: presales_agent
+      POSTGRES_USER: presales_app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      - "5434:5432"
+    volumes:
+      - presales_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U presales_app -d presales_agent"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build:
+      context: ../..
+      dockerfile: backend/Dockerfile
+    container_name: enterprise-presales-agent-api
+    restart: unless-stopped
+    env_file:
+      - ../../.env
+    environment:
+      DATABASE_URL: postgresql+psycopg://presales_app:${POSTGRES_PASSWORD}@db:5432/presales_agent
+    ports:
+      - "8000:8000"
+    volumes:
+      - ../../backend:/app/backend
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  presales_postgres_data:

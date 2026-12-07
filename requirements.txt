@@ -1,0 +1,45 @@
+
+# ==========================================
+# Enterprise Presales Solution Architect Agent
+# Python 3.12
+# ==========================================
+
+# Backend API
+fastapi
+uvicorn[standard]
+python-multipart
+
+# Frontend
+streamlit
+
+# Data validation and configuration
+pydantic
+pydantic-settings
+python-dotenv
+
+# Database
+sqlalchemy
+psycopg[binary]
+alembic
+pgvector
+
+# AI / LLM
+google-genai
+langchain
+langgraph
+
+# Document processing
+pymupdf
+python-docx
+openpyxl
+pandas
+
+# HTTP and retry handling
+httpx
+tenacity
+
+# Logging
+structlog
+
+# Utilities
+orjson
