@@ -7,6 +7,9 @@ from app.core.security import hash_password
 from app.models.user import User
 from app.schemas.auth import UserRegister
 
+from app.core.security import verify_password
+from app.core.token_service import create_access_token
+from app.services.token_service import create_refresh_token
 
 class EmailAlreadyRegisteredError(Exception):
     """Raised when an email address is already registered."""
@@ -36,6 +39,49 @@ def register_user(db: Session, payload: UserRegister) -> User:
     except IntegrityError as exc:
         db.rollback()
         raise EmailAlreadyRegisteredError from exc
+    except Exception:
+        db.rollback()
+        raise
+
+
+class InvalidCredentialsError(Exception):
+    """Raised when login credentials are invalid."""
+
+
+def login_user(
+    db: Session,
+    email: str,
+    password: str,
+) -> tuple[str, str]:
+    """Authenticate a user and issue access and refresh tokens."""
+
+    normalized_email = email.strip().lower()
+
+    user = db.scalar(
+        select(User).where(User.email == normalized_email)
+    )
+
+    if user is None:
+        raise InvalidCredentialsError
+
+    if not verify_password(password, user.hashed_password):
+        raise InvalidCredentialsError
+
+    if not user.is_active:
+        raise InvalidCredentialsError
+
+    try:
+        access_token = create_access_token(user.id)
+
+        refresh_token = create_refresh_token(
+            db=db,
+            user_id=user.id,
+        )
+
+        db.commit()
+
+        return access_token, refresh_token
+
     except Exception:
         db.rollback()
         raise
