@@ -6,6 +6,8 @@ from app.api.v1.auth import router as auth_router
 from app.database.session import engine
 from app.core.config import settings
 from app.api.v1 import auth, users
+from app.api.v1 import auth, users, workspaces
+from app.api.v1 import auth, users, workspaces, projects
 
 app = FastAPI(
     title="Enterprise Presales Solution Architect Agent",
@@ -16,6 +18,12 @@ app = FastAPI(
 # API routers
 app.include_router(
     auth.router,
+    prefix=settings.API_V1_PREFIX,
+)
+app.include_router(projects.router, prefix=settings.API_V1_PREFIX)
+
+app.include_router(
+    workspaces.router,
     prefix=settings.API_V1_PREFIX,
 )
 

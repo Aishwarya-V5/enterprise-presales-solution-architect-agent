@@ -10,6 +10,7 @@ from sqlalchemy import (
     String,
     Uuid,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -63,22 +64,28 @@ class Workspace(Base):
     )
 
     __table_args__ = (
-        CheckConstraint(
-            """
-            (
-                workspace_type = 'personal'
-                AND owner_user_id IS NOT NULL
-                AND organization_id IS NULL
-            )
-            OR
-            (
-                workspace_type = 'organization'
-                AND organization_id IS NOT NULL
-                AND owner_user_id IS NULL
-            )
-            """,
-            name="ck_workspace_owner",
-        ),
-        Index("ix_workspaces_owner_user_id", "owner_user_id"),
-        Index("ix_workspaces_organization_id", "organization_id"),
-    )
+    CheckConstraint(
+        """
+        (
+            workspace_type = 'personal'
+            AND owner_user_id IS NOT NULL
+            AND organization_id IS NULL
+        )
+        OR
+        (
+            workspace_type = 'organization'
+            AND organization_id IS NOT NULL
+            AND owner_user_id IS NULL
+        )
+        """,
+        name="ck_workspace_owner",
+    ),
+    Index("ix_workspaces_owner_user_id", "owner_user_id"),
+    Index("ix_workspaces_organization_id", "organization_id"),
+    Index(
+        "uq_workspaces_personal_owner",
+        "owner_user_id",
+        unique=True,
+        postgresql_where=text("workspace_type = 'personal'"),
+    ),
+)

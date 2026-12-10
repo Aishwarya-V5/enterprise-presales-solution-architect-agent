@@ -7,6 +7,7 @@ from app.core.security import hash_password
 from app.models.user import User
 from app.schemas.auth import UserRegister
 
+from app.repositories.workspace_repository import create_personal_workspace
 from app.core.security import verify_password
 from app.core.token_service import create_access_token
 from app.services.token_service import create_refresh_token
@@ -24,7 +25,10 @@ class EmailAlreadyRegisteredError(Exception):
     """Raised when an email address is already registered."""
 
 
+
 def register_user(db: Session, payload: UserRegister) -> User:
+    """Register a user and create their personal workspace atomically."""
+
     email = str(payload.email).strip().lower()
 
     existing_user = db.scalar(
@@ -42,16 +46,31 @@ def register_user(db: Session, payload: UserRegister) -> User:
 
     try:
         db.add(user)
+
+        # Persist the user within the current transaction
+        # so its generated UUID is available.
+        db.flush()
+
+        # Automatically create the user's personal workspace.
+        create_personal_workspace(
+            db=db,
+            user_id=user.id,
+            name="Personal Workspace",
+        )
+
+        # Commit both records together.
         db.commit()
         db.refresh(user)
+
         return user
+
     except IntegrityError as exc:
         db.rollback()
         raise EmailAlreadyRegisteredError from exc
+
     except Exception:
         db.rollback()
         raise
-
 
 class InvalidCredentialsError(Exception):
     """Raised when login credentials are invalid."""
