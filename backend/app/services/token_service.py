@@ -4,7 +4,7 @@ import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.refresh_token import RefreshToken
@@ -14,22 +14,20 @@ REFRESH_TOKEN_EXPIRE_DAYS = 7
 
 
 class InvalidRefreshTokenError(Exception):
-    """Raised when a refresh token is invalid or expired."""
+    """Raised when a refresh token is invalid, expired or revoked."""
 
 
-class RefreshTokenReuseError(InvalidRefreshTokenError):
-    """Raised when a previously rotated token is reused."""
+class RefreshTokenReuseDetected(Exception):
+    """Raised when an already-rotated refresh token is reused."""
 
 
 def generate_refresh_token() -> str:
-    """Generate a cryptographically secure random refresh token."""
-
+    """Generate a cryptographically secure opaque refresh token."""
     return secrets.token_urlsafe(48)
 
 
 def hash_refresh_token(token: str) -> str:
-    """Return the SHA-256 hash of a refresh token."""
-
+    """Hash a refresh token before storing it in the database."""
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
@@ -38,18 +36,19 @@ def create_refresh_token(
     user_id: uuid.UUID,
     family_id: uuid.UUID | None = None,
 ) -> str:
-    """Create and persist a hashed refresh-token record."""
+    """Create and persist a refresh token.
 
+    A new family is created for each login session.
+    Rotated tokens reuse the existing family ID.
+    """
     raw_token = generate_refresh_token()
 
     refresh_token = RefreshToken(
         user_id=user_id,
         family_id=family_id or uuid.uuid4(),
         token_hash=hash_refresh_token(raw_token),
-        expires_at=(
-            datetime.now(timezone.utc)
-            + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
-        ),
+        expires_at=datetime.now(timezone.utc)
+        + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS),
     )
 
     db.add(refresh_token)
@@ -62,8 +61,7 @@ def get_valid_refresh_token(
     db: Session,
     raw_token: str,
 ) -> RefreshToken:
-    """Retrieve a valid refresh token while locking its database row."""
-
+    """Retrieve and lock a valid refresh token."""
     token_hash = hash_refresh_token(raw_token)
 
     refresh_token = db.scalar(
@@ -86,36 +84,45 @@ def get_valid_refresh_token(
     return refresh_token
 
 
-def revoke_refresh_token(
-    db: Session,
-    raw_token: str,
-) -> None:
-    """Revoke an active refresh token."""
-
-    refresh_token = get_valid_refresh_token(db, raw_token)
-
-    refresh_token.revoked_at = datetime.now(timezone.utc)
-
-    db.flush()
-
-
 def rotate_refresh_token(
     db: Session,
     raw_token: str,
 ) -> str:
-    """
-    Rotate a refresh token within the caller's database transaction.
+    """Rotate a refresh token while protecting against concurrent reuse.
 
-    The caller must commit successful rotation or roll back failures.
-    Reuse detection revokes the token family and commits that revocation.
+    The caller owns the transaction and must commit or roll it back.
+    On RefreshTokenReuseDetected, the caller MUST commit the family
+    revocation before returning an authentication error.
     """
-
     token_hash = hash_refresh_token(raw_token)
 
-    current_token = db.scalar(
+    # First identify the token family without acquiring a row lock.
+    family_id = db.scalar(
+        select(RefreshToken.family_id).where(
+            RefreshToken.token_hash == token_hash
+        )
+    )
+
+    if family_id is None:
+        raise InvalidRefreshTokenError
+
+    # Lock every token in this family in deterministic order.
+    # This prevents competing rotations from locking family rows
+    # in inconsistent orders.
+    family_tokens = db.scalars(
         select(RefreshToken)
-        .where(RefreshToken.token_hash == token_hash)
+        .where(RefreshToken.family_id == family_id)
+        .order_by(RefreshToken.id)
         .with_for_update()
+    ).all()
+
+    current_token = next(
+        (
+            token
+            for token in family_tokens
+            if token.token_hash == token_hash
+        ),
+        None,
     )
 
     if current_token is None:
@@ -126,81 +133,49 @@ def rotate_refresh_token(
     # A previously rotated token is being reused.
     if current_token.revoked_at is not None:
         if current_token.replaced_by_id is not None:
-            db.execute(
-                update(RefreshToken)
-                .where(
-                    RefreshToken.family_id == current_token.family_id,
-                    RefreshToken.revoked_at.is_(None),
-                )
-                .values(revoked_at=now)
-            )
-            db.commit()
+            for token in family_tokens:
+                if token.revoked_at is None:
+                    token.revoked_at = now
 
-            raise RefreshTokenReuseError(
-                "Refresh-token reuse detected. Session family revoked."
-            )
+            db.flush()
+            raise RefreshTokenReuseDetected
 
         raise InvalidRefreshTokenError
 
     if current_token.expires_at <= now:
         raise InvalidRefreshTokenError
 
-    # Lock the token family before creating its replacement.
-    db.execute(
-        select(RefreshToken.id)
-        .where(RefreshToken.family_id == current_token.family_id)
-        .with_for_update()
-    ).all()
-
-    # Recheck state after acquiring family locks.
-    db.refresh(current_token)
-
-    if current_token.revoked_at is not None:
-        raise InvalidRefreshTokenError
-
-    if current_token.expires_at <= now:
-        raise InvalidRefreshTokenError
-
-    # Create replacement within the same session family.
-    new_raw_token = create_refresh_token(
+    # Generate the replacement in the same session family.
+    replacement_raw_token = create_refresh_token(
         db=db,
         user_id=current_token.user_id,
         family_id=current_token.family_id,
     )
 
     replacement = db.scalar(
-        select(RefreshToken)
-        .where(
-            RefreshToken.token_hash == hash_refresh_token(new_raw_token)
+        select(RefreshToken).where(
+            RefreshToken.token_hash
+            == hash_refresh_token(replacement_raw_token)
         )
     )
 
     if replacement is None:
-        raise RuntimeError("Failed to create replacement refresh token.")
+        raise RuntimeError("Replacement refresh token was not persisted.")
 
+    # Invalidate the old token and link it to its replacement.
     current_token.revoked_at = now
     current_token.replaced_by_id = replacement.id
 
     db.flush()
 
-    return new_raw_token
+    return replacement_raw_token
 
 
-def revoke_token_family(
+def revoke_refresh_token(
     db: Session,
-    family_id: uuid.UUID,
+    raw_token: str,
 ) -> None:
-    """Revoke every active token belonging to a session family."""
-
-    now = datetime.now(timezone.utc)
-
-    db.execute(
-        update(RefreshToken)
-        .where(
-            RefreshToken.family_id == family_id,
-            RefreshToken.revoked_at.is_(None),
-        )
-        .values(revoked_at=now)
-    )
-
+    """Revoke one active refresh token."""
+    refresh_token = get_valid_refresh_token(db, raw_token)
+    refresh_token.revoked_at = datetime.now(timezone.utc)
     db.flush()

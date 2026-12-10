@@ -4,7 +4,8 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from app.api.v1.auth import router as auth_router
 from app.database.session import engine
-
+from app.core.config import settings
+from app.api.v1 import auth, users
 
 app = FastAPI(
     title="Enterprise Presales Solution Architect Agent",
@@ -12,9 +13,15 @@ app = FastAPI(
     version="0.1.0",
 )
 
+# API routers
 app.include_router(
-    auth_router,
-    prefix="/api/v1",
+    auth.router,
+    prefix=settings.API_V1_PREFIX,
+)
+
+app.include_router(
+    users.router,
+    prefix=settings.API_V1_PREFIX,
 )
 
 @app.get("/health", tags=["Health"])

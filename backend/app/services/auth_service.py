@@ -11,6 +11,15 @@ from app.core.security import verify_password
 from app.core.token_service import create_access_token
 from app.services.token_service import create_refresh_token
 
+from app.models.refresh_token import RefreshToken
+from app.services.token_service import (
+    InvalidRefreshTokenError,
+    RefreshTokenReuseDetected,
+    create_refresh_token,
+    hash_refresh_token,
+    rotate_refresh_token,
+)
+
 class EmailAlreadyRegisteredError(Exception):
     """Raised when an email address is already registered."""
 
@@ -81,6 +90,54 @@ def login_user(
         db.commit()
 
         return access_token, refresh_token
+
+    except Exception:
+        db.rollback()
+        raise
+
+
+def refresh_session(
+    db: Session,
+    raw_refresh_token: str,
+) -> tuple[str, str]:
+    """Rotate a refresh token and issue a new access token."""
+
+    try:
+        # Identify the user associated with the supplied token.
+        token_hash = hash_refresh_token(raw_refresh_token)
+
+        user_id = db.scalar(
+            select(RefreshToken.user_id).where(
+                RefreshToken.token_hash == token_hash
+            )
+        )
+
+        if user_id is None:
+            raise InvalidRefreshTokenError
+
+        user = db.get(User, user_id)
+
+        if user is None or not user.is_active:
+            raise InvalidRefreshTokenError
+
+        # Rotate the refresh token.
+        new_refresh_token = rotate_refresh_token(
+            db=db,
+            raw_token=raw_refresh_token,
+        )
+
+        # Issue a new short-lived access token.
+        new_access_token = create_access_token(user.id)
+
+        # Persist the rotation.
+        db.commit()
+
+        return new_access_token, new_refresh_token
+
+    except RefreshTokenReuseDetected as exc:
+        # IMPORTANT: Persist family revocation before returning an error.
+        db.commit()
+        raise InvalidRefreshTokenError from exc
 
     except Exception:
         db.rollback()
