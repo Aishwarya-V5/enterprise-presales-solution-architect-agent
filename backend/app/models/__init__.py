@@ -1,4 +1,26 @@
+
 from app.models.user import User
 from app.models.refresh_token import RefreshToken
+from app.models.organization import Organization
+from app.models.organization_member import OrganizationMember
+from app.models.workspace import Workspace
+from app.models.project import Project
+from app.models.project_member import ProjectMember
+from app.models.chat_session import ChatSession
+from app.models.chat_message import ChatMessage
+from app.models.document import Document
+from app.models.document_permission import DocumentPermission
 
-__all__ = ["User", "RefreshToken"]
+__all__ = [
+    "User",
+    "RefreshToken",
+    "Organization",
+    "OrganizationMember",
+    "Workspace",
+    "Project",
+    "ProjectMember",
+    "ChatSession",
+    "ChatMessage",
+    "Document",
+    "DocumentPermission",
+]

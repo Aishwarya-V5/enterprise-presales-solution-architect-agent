@@ -14,10 +14,13 @@ from app.schemas.auth import (
 from app.services.auth_service import (
     EmailAlreadyRegisteredError,
     InvalidCredentialsError,
-    InvalidRefreshTokenError,
     login_user,
     refresh_session,
     register_user,
+)
+from app.services.token_service import (
+    InvalidRefreshTokenError,
+    revoke_refresh_token,
 )
 
 
@@ -113,3 +116,38 @@ def refresh_access_token(
             detail="Invalid or expired refresh token.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+
+@router.post(
+    "/logout",
+    status_code=status.HTTP_200_OK,
+)
+def logout(
+    payload: RefreshTokenRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    """Revoke the supplied refresh token."""
+
+    try:
+        revoke_refresh_token(
+            db=db,
+            raw_token=payload.refresh_token,
+        )
+
+        db.commit()
+
+        return {
+            "message": "Successfully logged out."
+        }
+
+    except InvalidRefreshTokenError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid, expired or revoked refresh token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    except Exception:
+        db.rollback()
+        raise
