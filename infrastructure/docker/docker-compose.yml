@@ -30,6 +30,7 @@ services:
       - "8000:8000"
     volumes:
       - ../../backend:/app/backend
+      - ../../storage/documents:/app/storage/documents
     depends_on:
       db:
         condition: service_healthy

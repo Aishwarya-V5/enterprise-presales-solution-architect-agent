@@ -2,12 +2,11 @@
 from fastapi import FastAPI, HTTPException, status
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
-from app.api.v1.auth import router as auth_router
-from app.database.session import engine
+
+from app.api.v1 import auth, users, workspaces, projects, documents
 from app.core.config import settings
-from app.api.v1 import auth, users
-from app.api.v1 import auth, users, workspaces
-from app.api.v1 import auth, users, workspaces, projects
+from app.database.session import engine
+
 
 app = FastAPI(
     title="Enterprise Presales Solution Architect Agent",
@@ -16,21 +15,12 @@ app = FastAPI(
 )
 
 # API routers
-app.include_router(
-    auth.router,
-    prefix=settings.API_V1_PREFIX,
-)
+app.include_router(auth.router, prefix=settings.API_V1_PREFIX)
+app.include_router(users.router, prefix=settings.API_V1_PREFIX)
+app.include_router(workspaces.router, prefix=settings.API_V1_PREFIX)
 app.include_router(projects.router, prefix=settings.API_V1_PREFIX)
+app.include_router(documents.router, prefix=settings.API_V1_PREFIX)
 
-app.include_router(
-    workspaces.router,
-    prefix=settings.API_V1_PREFIX,
-)
-
-app.include_router(
-    users.router,
-    prefix=settings.API_V1_PREFIX,
-)
 
 @app.get("/health", tags=["Health"])
 async def health_check() -> dict[str, str]:

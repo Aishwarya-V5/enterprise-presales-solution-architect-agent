@@ -11,6 +11,11 @@ build/
 .venv/
 venv/
 
+# Uploaded customer documents
+storage/documents/*
+!storage/documents/.gitkeep
+
+
 # Environment variables and secrets
 .env
 .env.*
