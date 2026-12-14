@@ -10,6 +10,8 @@ from app.models.chat_session import ChatSession
 from app.models.chat_message import ChatMessage
 from app.models.document import Document
 from app.models.document_permission import DocumentPermission
+from app.models.document_deletion_job import DocumentDeletionJob
+
 
 __all__ = [
     "User",
@@ -23,4 +25,5 @@ __all__ = [
     "ChatMessage",
     "Document",
     "DocumentPermission",
+    "DocumentDeletionJob",
 ]

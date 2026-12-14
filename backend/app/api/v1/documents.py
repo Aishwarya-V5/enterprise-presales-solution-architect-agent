@@ -3,14 +3,24 @@ from pathlib import Path
 from uuid import UUID
 from zipfile import BadZipFile, ZipFile
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
-from sqlalchemy.exc import SQLAlchemyError
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    UploadFile,
+    status,
+)
+from fastapi.responses import FileResponse
+from app.core.storage import resolve_document_path
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
 from app.dependencies.authentication import get_current_user
 from app.models.document import Document
 from app.models.user import User
+
 from app.services.document_storage import (
     DocumentStorageError,
     EmptyUploadError,
@@ -18,6 +28,12 @@ from app.services.document_storage import (
     UnsupportedFileExtensionError,
     save_upload,
 )
+
+from app.services.document_deletion import (
+    DocumentDeletionError,
+    delete_document_safely,
+)
+
 from app.services.permission_service import (
     ProjectAccessDeniedError,
     ProjectNotFoundError,
@@ -25,6 +41,9 @@ from app.services.permission_service import (
 )
 from app.schemas.documents import DocumentResponse
 
+import logging
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
 
@@ -185,3 +204,218 @@ async def upload_project_document(
 
         raise
 
+
+
+@router.get(
+    "/projects/{project_id}",
+    response_model=list[DocumentResponse],
+    status_code=status.HTTP_200_OK,
+)
+def list_project_documents(
+    project_id: UUID,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> list[DocumentResponse]:
+    """
+    List documents belonging to a project.
+
+    Only users with project viewing permission can access this endpoint.
+    """
+
+    try:
+        require_project_permission(
+            db=db,
+            project_id=project_id,
+            user_id=current_user.id,
+            permission="view",
+        )
+
+    except ProjectNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Project not found.",
+        ) from None
+
+    except ProjectAccessDeniedError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to view this project.",
+        ) from None
+
+    documents = (
+        db.query(Document)
+        .filter(Document.project_id == project_id)
+        .order_by(Document.created_at.desc(), Document.id.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+
+    return documents
+
+
+@router.get(
+    "/{document_id}",
+    response_model=DocumentResponse,
+    status_code=status.HTTP_200_OK,
+)
+def get_document(
+    document_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> DocumentResponse:
+    """Retrieve document metadata if the user can view its project."""
+
+    document = (
+        db.query(Document)
+        .filter(Document.id == document_id)
+        .first()
+    )
+
+    if document is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found.",
+        )
+
+    try:
+        require_project_permission(
+            db=db,
+            project_id=document.project_id,
+            user_id=current_user.id,
+            permission="view",
+        )
+
+    except ProjectNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found.",
+        ) from None
+
+    except ProjectAccessDeniedError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to view this document.",
+        ) from None
+
+    return document
+
+
+@router.get(
+    "/{document_id}/download",
+    response_class=FileResponse,
+    status_code=status.HTTP_200_OK,
+)
+def download_document(
+    document_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> FileResponse:
+    """Download a document if the user can view its parent project."""
+
+    document = (
+        db.query(Document)
+        .filter(Document.id == document_id)
+        .first()
+    )
+
+    if document is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found.",
+        )
+
+    try:
+        require_project_permission(
+            db=db,
+            project_id=document.project_id,
+            user_id=current_user.id,
+            permission="view",
+        )
+
+    except (ProjectNotFoundError, ProjectAccessDeniedError):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found.",
+        ) from None
+
+    try:
+        document_path = resolve_document_path(document.storage_key)
+
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Invalid document storage reference.",
+        ) from None
+
+    if not document_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document file not found.",
+        )
+
+    return FileResponse(
+        path=document_path,
+        media_type=document.content_type,
+        filename=document.original_filename,
+        content_disposition_type="attachment",
+    )
+
+
+
+@router.delete(
+    "/{document_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def delete_document(
+    document_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> None:
+    """Delete a document using the persistent deletion workflow."""
+
+    document = (
+        db.query(Document)
+        .filter(Document.id == document_id)
+        .with_for_update()
+        .first()
+    )
+
+    if document is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found.",
+        )
+
+    try:
+        require_project_permission(
+            db=db,
+            project_id=document.project_id,
+            user_id=current_user.id,
+            permission="create_document",
+        )
+
+    except (ProjectNotFoundError, ProjectAccessDeniedError):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found.",
+        ) from None
+
+    try:
+        delete_document_safely(
+            db=db,
+            document=document,
+        )
+
+    except DocumentDeletionError:
+        logger.exception(
+            "Document deletion failed for document_id=%s",
+            document_id,
+        )
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to complete document deletion.",
+        ) from None

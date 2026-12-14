@@ -47,3 +47,6 @@ orjson
 pwdlib[argon2]
 PyJWT
 email-validator
+
+pytest>=8.0,<10.0
+pytest-cov>=5.0,<8.0

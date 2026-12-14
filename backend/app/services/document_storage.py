@@ -8,7 +8,9 @@ from fastapi import UploadFile
 
 from app.core.storage import (
     DOCUMENT_STORAGE_PATH,
+    DOCUMENT_QUARANTINE_PATH,
     MAX_UPLOAD_SIZE_BYTES,
+    resolve_document_path,
 )
 
 
@@ -41,6 +43,14 @@ class StoredDocument:
     storage_path: Path
     size_bytes: int
     checksum_sha256: str
+
+
+@dataclass(frozen=True)
+class QuarantinedDocument:
+    """Reference to a temporarily quarantined document."""
+
+    original_path: Path
+    quarantine_path: Path
 
 
 async def save_upload(upload: UploadFile) -> StoredDocument:
@@ -104,3 +114,176 @@ async def save_upload(upload: UploadFile) -> StoredDocument:
 
     finally:
         await upload.close()
+
+
+def _validate_quarantine_path(path: Path) -> Path:
+    """
+    Ensure a quarantine path belongs directly to the quarantine directory.
+    """
+
+    quarantine_root = DOCUMENT_QUARANTINE_PATH.resolve()
+    resolved_path = path.resolve()
+
+    if resolved_path.parent != quarantine_root:
+        raise DocumentStorageError("Invalid quarantine path.")
+
+    return resolved_path
+
+def move_to_quarantine(
+    storage_key: str,
+    quarantine_key: str,
+) -> QuarantinedDocument:
+    """Move a document to its pre-assigned quarantine filename."""
+
+    try:
+        source_path = resolve_document_path(storage_key)
+
+        if not source_path.is_file():
+            raise DocumentStorageError(
+                "Stored document does not exist."
+            )
+
+        if (
+            not quarantine_key
+            or Path(quarantine_key).name != quarantine_key
+            or not quarantine_key.endswith(".quarantine")
+        ):
+            raise DocumentStorageError(
+                "Invalid quarantine filename."
+            )
+
+        DOCUMENT_QUARANTINE_PATH.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        quarantine_root = DOCUMENT_QUARANTINE_PATH.resolve()
+        quarantine_path = quarantine_root / quarantine_key
+
+        if quarantine_path.exists():
+            raise DocumentStorageError(
+                "Quarantine destination already exists."
+            )
+
+        source_path.rename(quarantine_path)
+
+        return QuarantinedDocument(
+            original_path=source_path,
+            quarantine_path=quarantine_path,
+        )
+
+    except ValueError as exc:
+        raise DocumentStorageError(
+            "Invalid document storage reference."
+        ) from exc
+
+    except OSError as exc:
+        raise DocumentStorageError(
+            "Unable to quarantine the stored document."
+        ) from exc
+
+
+def get_quarantined_document(
+    storage_key: str,
+    quarantine_key: str,
+) -> QuarantinedDocument:
+    """Reconstruct and validate a quarantined document reference."""
+
+    try:
+        original_path = resolve_document_path(storage_key)
+
+        if (
+            not quarantine_key
+            or Path(quarantine_key).name != quarantine_key
+            or not quarantine_key.endswith(".quarantine")
+        ):
+            raise DocumentStorageError("Invalid quarantine filename.")
+
+        quarantine_root = DOCUMENT_QUARANTINE_PATH.resolve()
+        quarantine_path = (quarantine_root / quarantine_key).resolve()
+
+        if quarantine_path.parent != quarantine_root:
+            raise DocumentStorageError("Invalid quarantine path.")
+
+        return QuarantinedDocument(
+            original_path=original_path,
+            quarantine_path=quarantine_path,
+        )
+
+    except ValueError as exc:
+        raise DocumentStorageError(
+            "Invalid document storage reference."
+        ) from exc
+
+def restore_from_quarantine(
+    quarantined_document: QuarantinedDocument,
+) -> None:
+    """
+    Restore a quarantined document to its original location.
+    """
+
+    try:
+        quarantine_path = _validate_quarantine_path(
+            quarantined_document.quarantine_path
+        )
+
+        if not quarantine_path.is_file():
+            raise DocumentStorageError(
+                "Quarantined document does not exist."
+            )
+
+        original_path = resolve_document_path(
+            quarantined_document.original_path.name
+        )
+
+        if original_path != quarantined_document.original_path:
+            raise DocumentStorageError(
+                "Invalid original document path."
+            )
+
+        if original_path.exists():
+            raise DocumentStorageError(
+                "Original document path already exists."
+            )
+
+        DOCUMENT_STORAGE_PATH.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        quarantine_path.replace(original_path)
+
+    except ValueError as exc:
+        raise DocumentStorageError(
+            "Invalid document restoration path."
+        ) from exc
+
+    except OSError as exc:
+        raise DocumentStorageError(
+            "Unable to restore the quarantined document."
+        ) from exc
+
+
+def permanently_delete_quarantined(
+    quarantined_document: QuarantinedDocument,
+) -> None:
+    """
+    Permanently remove a quarantined document.
+    """
+
+    try:
+        quarantine_path = _validate_quarantine_path(
+            quarantined_document.quarantine_path
+        )
+
+        if not quarantine_path.is_file():
+            raise DocumentStorageError(
+                "Quarantined document does not exist."
+            )
+
+        quarantine_path.unlink()
+
+    except OSError as exc:
+        raise DocumentStorageError(
+            "Unable to permanently delete the quarantined document."
+        ) from exc
