@@ -11,8 +11,18 @@ BlockType = Literal["text", "table"]
 class SourceLocation(BaseModel):
     filename: str
     file_type: FileType
+
+    # PDF location
     page_number: int | None = None
+
+    # DOCX location
+    paragraph_index: int | None = None
+    table_index: int | None = None
+
+    # Optional semantic section
     section: str | None = None
+
+    # XLSX location
     sheet_name: str | None = None
     cell_range: str | None = None
 

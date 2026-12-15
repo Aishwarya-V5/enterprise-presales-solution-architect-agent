@@ -1,6 +1,5 @@
-
 from functools import lru_cache
-
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL
 
@@ -18,6 +17,10 @@ class Settings(BaseSettings):
     POSTGRES_DB: str = "presales_agent"
     POSTGRES_USER: str = "presales_app"
     POSTGRES_PASSWORD: str
+
+    # Gemini AI configuration
+    GEMINI_API_KEY: SecretStr | None = None
+    GEMINI_MODEL: str = "gemini-3.8-flash"
 
     # JWT authentication configuration
     JWT_SECRET_KEY: str
