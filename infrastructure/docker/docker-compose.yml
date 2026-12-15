@@ -35,6 +35,7 @@ services:
       db:
         condition: service_healthy
 
+  
   document-worker:
     build:
       context: ../..
@@ -58,6 +59,31 @@ services:
       db:
         condition: service_healthy
     stop_grace_period: 30s
+
+  document-ingestion-worker:
+    build:
+      context: ../..
+      dockerfile: backend/Dockerfile
+    container_name: enterprise-presales-agent-document-ingestion-worker
+    restart: unless-stopped
+    command:
+      - python
+      - -m
+      - app.workers.document_ingestion_runner
+    env_file:
+      - ../../.env
+    environment:
+      DOCUMENT_INGESTION_POLL_SECONDS: "5"
+      DOCUMENT_INGESTION_BATCH_SIZE: "5"
+      LOG_LEVEL: INFO
+    volumes:
+      - ../../backend:/app/backend
+      - ../../storage/documents:/app/storage/documents
+    depends_on:
+      db:
+        condition: service_healthy
+    stop_grace_period: 30s
+
 
 volumes:
   presales_postgres_data:

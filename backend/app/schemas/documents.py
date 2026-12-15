@@ -16,6 +16,7 @@ class DocumentResponse(BaseModel):
     file_size_bytes: int
     checksum_sha256: str
     processing_status: str
+    processing_error: str | None = None
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
