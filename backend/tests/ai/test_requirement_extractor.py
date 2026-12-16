@@ -1,4 +1,5 @@
 
+import json
 from types import SimpleNamespace
 from uuid import uuid4
 from unittest.mock import MagicMock, patch
@@ -6,7 +7,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from app.ai.services.requirement_extractor import (
+    MAX_BATCH_CHARACTERS,
     RequirementExtractionError,
+    _build_batches,
     extract_requirements,
 )
 
@@ -32,33 +35,38 @@ def mock_gemini_response(text):
     return response
 
 
+def candidate_response(segment_id, quote):
+    return mock_gemini_response(
+        json.dumps({
+            "requirements": [
+                {
+                    "description": quote,
+                    "domain": "virtualization",
+                    "requirement_type": "technical",
+                    "priority": "mandatory",
+                    "confidence": 0.99,
+                    "clarification_required": False,
+                    "clarification_reason": None,
+                    "evidence": [
+                        {
+                            "segment_id": segment_id,
+                            "quoted_text": quote,
+                        }
+                    ],
+                }
+            ]
+        })
+    )
+
+
 @patch("app.ai.services.requirement_extractor.get_gemini_client")
 def test_successful_extraction(mock_get_client, document_id, source_block):
     mock_client = MagicMock()
     mock_get_client.return_value = mock_client
 
-    mock_client.models.generate_content.return_value = mock_gemini_response(
-        """
-        {
-            "requirements": [
-                {
-                    "description": "The solution must support 500 virtual machines.",
-                    "domain": "virtualization",
-                    "requirement_type": "technical",
-                    "priority": "mandatory",
-                    "confidence": 0.99,
-                    "clarification_required": false,
-                    "clarification_reason": null,
-                    "evidence": [
-                        {
-                            "block_sequence": 0,
-                            "quoted_text": "The solution must support 500 virtual machines."
-                        }
-                    ]
-                }
-            ]
-        }
-        """
+    mock_client.models.generate_content.return_value = candidate_response(
+        "segment-00000000",
+        source_block.content,
     )
 
     result = extract_requirements(document_id, [source_block])
@@ -70,34 +78,15 @@ def test_successful_extraction(mock_get_client, document_id, source_block):
 
 
 @patch("app.ai.services.requirement_extractor.get_gemini_client")
-def test_invalid_evidence_block_is_rejected(
+def test_invalid_evidence_segment_is_rejected(
     mock_get_client, document_id, source_block
 ):
     mock_client = MagicMock()
     mock_get_client.return_value = mock_client
 
-    mock_client.models.generate_content.return_value = mock_gemini_response(
-        """
-        {
-            "requirements": [
-                {
-                    "description": "The solution must support 500 virtual machines.",
-                    "domain": "virtualization",
-                    "requirement_type": "technical",
-                    "priority": "mandatory",
-                    "confidence": 0.99,
-                    "clarification_required": false,
-                    "clarification_reason": null,
-                    "evidence": [
-                        {
-                            "block_sequence": 999,
-                            "quoted_text": "The solution must support 500 virtual machines."
-                        }
-                    ]
-                }
-            ]
-        }
-        """
+    mock_client.models.generate_content.return_value = candidate_response(
+        "unknown-segment",
+        source_block.content,
     )
 
     with pytest.raises(RequirementExtractionError, match="Unknown evidence"):
@@ -140,13 +129,6 @@ def test_empty_document_returns_empty_result(document_id):
     assert result.total_requirements == 0
 
 
-
-from app.ai.services.requirement_extractor import (
-    MAX_BATCH_CHARACTERS,
-    _build_batches,
-)
-
-
 def test_build_batches_preserves_all_source_blocks(document_id):
     blocks = [
         SimpleNamespace(
@@ -158,10 +140,15 @@ def test_build_batches_preserves_all_source_blocks(document_id):
         for index in range(3)
     ]
 
-    batches, source_lookup = _build_batches(blocks)
+    batches, lookup = _build_batches(blocks)
 
     assert len(batches) == 1
-    assert set(source_lookup.keys()) == {0, 1, 2}
+    assert set(lookup["sources"].keys()) == {0, 1, 2}
+
+    batch_data = json.loads(batches[0])
+    assert len(batch_data) == 3
+
+    assert all("segment_id" in item for item in batch_data)
 
 
 def test_build_batches_splits_large_documents(document_id):
@@ -180,14 +167,75 @@ def test_build_batches_splits_large_documents(document_id):
         ),
     ]
 
-    batches, source_lookup = _build_batches(blocks)
+    batches, lookup = _build_batches(blocks)
 
     assert len(batches) == 2
-    assert set(source_lookup.keys()) == {0, 1}
+    assert set(lookup["sources"].keys()) == {0, 1}
+
+    segments = lookup["segments"]
+
+    block_zero_segments = [
+        segment
+        for segment in segments.values()
+        if segment["block_sequence"] == 0
+    ]
+
+    assert len(block_zero_segments) == 2
+    assert block_zero_segments[0]["start"] == 0
+    assert block_zero_segments[0]["end"] == MAX_BATCH_CHARACTERS
+    assert block_zero_segments[1]["start"] == MAX_BATCH_CHARACTERS
+    assert block_zero_segments[1]["end"] == MAX_BATCH_CHARACTERS + 100
 
 
 def test_build_batches_preserves_empty_document(document_id):
-    batches, source_lookup = _build_batches([])
+    batches, lookup = _build_batches([])
 
     assert batches == []
-    assert source_lookup == {}
+    assert lookup["segments"] == {}
+    assert lookup["sources"] == {}
+
+
+@patch("app.ai.services.requirement_extractor.get_gemini_client")
+def test_evidence_quote_must_exist_in_original_block(
+    mock_get_client, document_id, source_block
+):
+    mock_client = MagicMock()
+    mock_get_client.return_value = mock_client
+
+    mock_client.models.generate_content.return_value = candidate_response(
+        "segment-00000000",
+        "The solution supports 900 virtual machines.",
+    )
+
+    with pytest.raises(RequirementExtractionError, match="Evidence quote"):
+        extract_requirements(document_id, [source_block])
+
+
+@patch("app.ai.services.requirement_extractor.get_gemini_client")
+def test_evidence_from_another_segment_is_rejected(
+    mock_get_client, document_id
+):
+    mock_client = MagicMock()
+    mock_get_client.return_value = mock_client
+
+    target_quote = "The solution must support 500 virtual machines."
+
+    block = SimpleNamespace(
+        id=uuid4(),
+        document_id=document_id,
+        sequence=0,
+        content="A" * MAX_BATCH_CHARACTERS + target_quote,
+    )
+
+    # The quote belongs to the second segment, but Gemini references
+    # the first segment.
+    mock_client.models.generate_content.return_value = candidate_response(
+        "segment-00000000",
+        target_quote,
+    )
+
+    with pytest.raises(
+        RequirementExtractionError,
+        match="referenced segment",
+    ):
+        extract_requirements(document_id, [block])

@@ -29,10 +29,11 @@ RULES:
    incomplete, contradictory, or missing essential technical details.
 9. Explain why clarification is required.
 10. Every requirement must contain at least one evidence reference.
-11. Evidence quoted_text must be copied exactly from its source block.
-12. Evidence block_sequence must match the supplied source block.
-13. Do not recommend products, vendors, or architectures.
-14. Do not convert general informational content into requirements.
+11. Every requirement must contain at least one evidence reference.
+12. Each evidence reference must contain the exact segment_id supplied
+    with its source text.
+13. Evidence quoted_text must be copied exactly from that segment.
+14. Never invent or modify segment identifiers.
 15. If the document contains no actual requirements, return an empty
     requirements list.
 

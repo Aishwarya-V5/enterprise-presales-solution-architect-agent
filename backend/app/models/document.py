@@ -3,12 +3,13 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
     DateTime,
     ForeignKey,
     Index,
-    BigInteger,
     String,
+    Text,
     Uuid,
     func,
 )
@@ -90,10 +91,27 @@ class Document(Base):
         nullable=False,
     )
 
+    requirement_processing_status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="pending",
+        server_default="pending",
+    )
+
+    requirement_processing_error: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+
     __table_args__ = (
         CheckConstraint(
             "file_size_bytes > 0",
             name="ck_document_file_size",
+        ),
+        CheckConstraint(
+            "requirement_processing_status IN "
+            "('pending', 'processing', 'ready', 'failed')",
+            name="ck_document_requirement_processing_status",
         ),
         CheckConstraint(
             """

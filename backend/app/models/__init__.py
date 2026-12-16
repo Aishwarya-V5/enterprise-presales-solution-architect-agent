@@ -12,7 +12,7 @@ from app.models.document import Document
 from app.models.document_permission import DocumentPermission
 from app.models.document_deletion_job import DocumentDeletionJob
 from app.models.document_extracted_block import DocumentExtractedBlock
-
+from app.models.requirement import Requirement, RequirementEvidence
 
 __all__ = [
     "User",
@@ -28,4 +28,6 @@ __all__ = [
     "DocumentPermission",
     "DocumentDeletionJob",
     "DocumentExtractedBlock",
+    "Requirement",
+    "RequirementEvidence"
 ]

@@ -20,14 +20,18 @@ from app.services.requirement_validation_service import (
     RequirementValidationError,
     validate_extraction_result,
 )
+from app.ai.services.requirement_deduplication import (
+    deduplicate_requirements,
+)
 
 logger = logging.getLogger(__name__)
 
 MAX_BATCH_CHARACTERS = 80_000
+MAX_OUTPUT_TOKENS = 8192
 
 
 class EvidenceCandidate(BaseModel):
-    block_sequence: int = Field(ge=0)
+    segment_id: str = Field(min_length=1)
     quoted_text: str = Field(min_length=1)
 
 
@@ -51,18 +55,25 @@ class RequirementExtractionError(Exception):
 
 
 def _build_batches(blocks: list) -> tuple[list[str], dict]:
-    """Split source blocks into bounded batches without losing evidence IDs."""
+    """Split blocks into batches with unique segment identifiers."""
 
-    batches = []
-    current_batch = []
+    batches: list[str] = []
+    current_batch: list[dict] = []
     current_size = 0
-    source_lookup = {}
+
+    segment_lookup: dict[str, dict] = {}
+    source_lookup: dict = {}
 
     for block in blocks:
         content = block.content
 
         if not content or not content.strip():
             continue
+
+        if block.sequence in source_lookup:
+            raise RequirementExtractionError(
+                f"Duplicate source block sequence: {block.sequence}"
+            )
 
         source_lookup[block.sequence] = {
             "id": block.id,
@@ -71,93 +82,173 @@ def _build_batches(blocks: list) -> tuple[list[str], dict]:
             "content": content,
         }
 
-        # Split exceptionally large blocks while preserving their sequence.
-        segments = [
-            content[i:i + MAX_BATCH_CHARACTERS]
-            for i in range(0, len(content), MAX_BATCH_CHARACTERS)
-        ]
+        offset = 0
 
-        for segment in segments:
-            item = {
+        while offset < len(content):
+            remaining_capacity = MAX_BATCH_CHARACTERS - current_size
+
+            if remaining_capacity == 0:
+                batches.append(
+                    json.dumps(current_batch, ensure_ascii=False)
+                )
+                current_batch = []
+                current_size = 0
+                remaining_capacity = MAX_BATCH_CHARACTERS
+
+            segment_content = content[
+                offset:offset + remaining_capacity
+            ]
+
+            segment_id = f"segment-{len(segment_lookup):08d}"
+
+            segment_lookup[segment_id] = {
                 "block_sequence": block.sequence,
-                "content": segment,
+                "start": offset,
+                "end": offset + len(segment_content),
             }
 
-            if current_batch and (
-                current_size + len(segment) > MAX_BATCH_CHARACTERS
-            ):
+            current_batch.append({
+                "segment_id": segment_id,
+                "block_sequence": block.sequence,
+                "content": segment_content,
+            })
+
+            current_size += len(segment_content)
+            offset += len(segment_content)
+
+            if current_size >= MAX_BATCH_CHARACTERS:
                 batches.append(
                     json.dumps(current_batch, ensure_ascii=False)
                 )
                 current_batch = []
                 current_size = 0
 
-            current_batch.append(item)
-            current_size += len(segment)
-
     if current_batch:
-        batches.append(json.dumps(current_batch, ensure_ascii=False))
+        batches.append(
+            json.dumps(current_batch, ensure_ascii=False)
+        )
 
-    return batches, source_lookup
+    return batches, {
+        "segments": segment_lookup,
+        "sources": source_lookup,
+    }
 
 
-def _extract_batch(client, document_blocks: str) -> CandidateExtractionResponse:
-    """Call Gemini for one bounded document batch."""
+def _extract_batch(
+    client,
+    document_blocks: str,
+) -> CandidateExtractionResponse:
+    """Extract requirements from one bounded batch."""
 
     prompt = REQUIREMENT_EXTRACTION_USER_PROMPT.format(
         document_blocks=document_blocks
     )
 
-    response = client.models.generate_content(
-        model=get_gemini_model(),
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=REQUIREMENT_EXTRACTION_SYSTEM_PROMPT,
-            response_mime_type="application/json",
-            response_json_schema=(
-                CandidateExtractionResponse.model_json_schema()
-            ),
-            temperature=0.1,
-            max_output_tokens=8192,
-        ),
+    model_name = get_gemini_model()
+
+    logger.info(
+        "Calling Gemini requirement extraction: model=%s input_characters=%s",
+        model_name,
+        len(document_blocks),
     )
 
-    if not response.text:
-        raise RequirementExtractionError(
-            "Gemini returned an empty response."
+    try:
+        response = client.models.generate_content(
+            model=model_name,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=REQUIREMENT_EXTRACTION_SYSTEM_PROMPT,
+                response_mime_type="application/json",
+                response_json_schema=(
+                    CandidateExtractionResponse.model_json_schema()
+                ),
+                temperature=0.1,
+                max_output_tokens=MAX_OUTPUT_TOKENS,
+            ),
         )
 
-    return CandidateExtractionResponse.model_validate_json(response.text)
+        if not response.text:
+            raise RequirementExtractionError(
+                "Gemini returned an empty response."
+            )
+
+        return CandidateExtractionResponse.model_validate_json(
+            response.text
+        )
+
+    except RequirementExtractionError:
+        raise
+
+    except Exception as exc:
+        logger.exception(
+            "Gemini batch extraction failed: "
+            "model=%s error_type=%s error=%s",
+            model_name,
+            type(exc).__name__,
+            str(exc),
+        )
+        raise RequirementExtractionError(
+            "Gemini batch extraction failed."
+        ) from exc
 
 
 def _map_candidates_to_result(
     document_id: UUID,
     candidates: list[RequirementCandidate],
-    source_lookup: dict,
+    lookup: dict,
 ) -> RequirementExtractionResult:
-    """Map candidate evidence to trusted database identifiers."""
+    """Map Gemini segment evidence to trusted database identifiers."""
 
     requirements = []
 
+    segments = lookup["segments"]
+    sources = lookup["sources"]
+
     for index, candidate in enumerate(candidates, start=1):
         evidence_items = []
+        seen_evidence = set()
 
         for evidence in candidate.evidence:
-            source = source_lookup.get(evidence.block_sequence)
+            segment = segments.get(evidence.segment_id)
 
-            if source is None:
+            if segment is None:
                 raise RequirementExtractionError(
-                    f"Unknown evidence block sequence: "
-                    f"{evidence.block_sequence}"
+                    f"Unknown evidence segment: {evidence.segment_id}"
                 )
+
+            sequence = segment["block_sequence"]
+            source = sources[sequence]
+            quote = evidence.quoted_text
+
+            segment_content = source["content"][
+                segment["start"]:segment["end"]
+            ]
+
+            if not quote or quote not in segment_content:
+                raise RequirementExtractionError(
+                    "Evidence quote does not exist in referenced "
+                    f"segment {evidence.segment_id}."
+                )
+
+            evidence_key = (sequence, quote)
+
+            if evidence_key in seen_evidence:
+                continue
+
+            seen_evidence.add(evidence_key)
 
             evidence_items.append(
                 RequirementEvidence(
                     document_id=document_id,
                     block_id=source["id"],
-                    block_sequence=source["sequence"],
-                    quoted_text=evidence.quoted_text,
+                    block_sequence=sequence,
+                    quoted_text=quote,
                 )
+            )
+
+        if not evidence_items:
+            raise RequirementExtractionError(
+                "Requirement has no valid source evidence."
             )
 
         requirements.append(
@@ -186,7 +277,7 @@ def extract_requirements(
     document_id: UUID,
     blocks: list,
 ) -> RequirementExtractionResult:
-    """Extract and validate requirements across multiple document batches."""
+    """Extract, deduplicate, and validate requirements across batches."""
 
     if not blocks:
         return RequirementExtractionResult(
@@ -196,7 +287,7 @@ def extract_requirements(
             model_version=get_gemini_model(),
         )
 
-    batches, source_lookup = _build_batches(blocks)
+    batches, lookup = _build_batches(blocks)
 
     if not batches:
         return RequirementExtractionResult(
@@ -210,9 +301,15 @@ def extract_requirements(
         client = get_gemini_client()
         all_candidates = []
 
+        logger.info(
+            "Starting requirement extraction: document_id=%s batches=%s",
+            document_id,
+            len(batches),
+        )
+
         for batch_index, batch in enumerate(batches, start=1):
             logger.info(
-                "Extracting requirements from batch %s/%s for document %s",
+                "Extracting requirements: batch=%s/%s document_id=%s",
                 batch_index,
                 len(batches),
                 document_id,
@@ -224,7 +321,18 @@ def extract_requirements(
         result = _map_candidates_to_result(
             document_id,
             all_candidates,
-            source_lookup,
+            lookup,
+        )
+
+        deduplicated_requirements = deduplicate_requirements(
+            result.requirements
+        )
+
+        result = result.model_copy(
+            update={
+                "requirements": deduplicated_requirements,
+                "total_requirements": len(deduplicated_requirements),
+            }
         )
 
         validation_lookup = {
@@ -233,27 +341,41 @@ def extract_requirements(
                 "sequence": source["sequence"],
                 "content": source["content"],
             }
-            for source in source_lookup.values()
+            for source in lookup["sources"].values()
         }
 
         validate_extraction_result(result, validation_lookup)
+
+        logger.info(
+            "Requirement extraction completed: "
+            "document_id=%s requirements=%s",
+            document_id,
+            result.total_requirements,
+        )
 
         return result
 
     except RequirementValidationError:
         logger.exception(
-            "Requirement validation failed for document %s",
+            "Requirement validation failed: document_id=%s",
             document_id,
         )
         raise
 
     except RequirementExtractionError:
+        logger.exception(
+            "Requirement extraction failed: document_id=%s",
+            document_id,
+        )
         raise
 
     except Exception as exc:
         logger.exception(
-            "Requirement extraction failed for document %s",
+            "Unexpected requirement extraction failure: "
+            "document_id=%s error_type=%s error=%s",
             document_id,
+            type(exc).__name__,
+            str(exc),
         )
         raise RequirementExtractionError(
             "Unable to extract requirements from the document."
