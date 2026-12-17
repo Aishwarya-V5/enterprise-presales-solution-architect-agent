@@ -8,6 +8,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     String,
     Text,
     Uuid,
@@ -103,6 +104,33 @@ class Document(Base):
         nullable=True,
     )
 
+    requirement_processing_attempts: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+
+    requirement_next_retry_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    requirement_processing_claim_token: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        nullable=True,
+    )
+
+    requirement_processing_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    requirement_processing_lease_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
     __table_args__ = (
         CheckConstraint(
             "file_size_bytes > 0",
@@ -112,6 +140,39 @@ class Document(Base):
             "requirement_processing_status IN "
             "('pending', 'processing', 'ready', 'failed')",
             name="ck_document_requirement_processing_status",
+        ),
+        CheckConstraint(
+            "requirement_processing_attempts >= 0",
+            name="ck_document_requirement_processing_attempts",
+        ),
+        CheckConstraint(
+            """
+            (
+                requirement_processing_status = 'processing'
+                AND requirement_processing_claim_token IS NOT NULL
+                AND requirement_processing_started_at IS NOT NULL
+                AND requirement_processing_lease_until IS NOT NULL
+            )
+            OR
+            (
+                requirement_processing_status != 'processing'
+                AND requirement_processing_claim_token IS NULL
+                AND requirement_processing_started_at IS NULL
+                AND requirement_processing_lease_until IS NULL
+            )
+            """,
+            name="ck_document_requirement_processing_lease",
+        ),
+        Index(
+            "ix_documents_requirement_processing_lease",
+            "requirement_processing_status",
+            "requirement_processing_lease_until",
+        ),
+        Index(
+            "ix_documents_requirement_retry",
+            "requirement_processing_status",
+            "requirement_next_retry_at",
+            "created_at",
         ),
         CheckConstraint(
             """

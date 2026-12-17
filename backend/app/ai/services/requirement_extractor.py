@@ -5,7 +5,7 @@ from uuid import UUID
 
 from google.genai import types
 from pydantic import BaseModel, Field
-
+from google.genai.errors import APIError
 from app.ai.gemini_client import get_gemini_client, get_gemini_model
 from app.ai.prompts.requirement_extraction import (
     REQUIREMENT_EXTRACTION_SYSTEM_PROMPT,
@@ -53,6 +53,14 @@ class CandidateExtractionResponse(BaseModel):
 class RequirementExtractionError(Exception):
     """Raised when requirement extraction fails."""
 
+class TransientRequirementExtractionError(
+    RequirementExtractionError
+):
+    """Raised when extraction fails due to a retryable provider error."""
+
+    def __init__(self, message: str, status_code: int) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 def _build_batches(blocks: list) -> tuple[list[str], dict]:
     """Split blocks into batches with unique segment identifiers."""
@@ -178,6 +186,24 @@ def _extract_batch(
 
     except RequirementExtractionError:
         raise
+
+    except APIError as exc:
+        logger.exception(
+            "Gemini API error: model=%s status_code=%s status=%s",
+            model_name,
+            exc.code,
+            exc.status,
+        )
+
+        if exc.code == 429 or 500 <= exc.code < 600:
+            raise TransientRequirementExtractionError(
+                "Gemini temporarily unavailable.",
+                status_code=exc.code,
+            ) from exc
+
+        raise RequirementExtractionError(
+            "Gemini rejected the extraction request."
+        ) from exc
 
     except Exception as exc:
         logger.exception(

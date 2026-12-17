@@ -1,10 +1,12 @@
 
 import logging
+from datetime import datetime, timezone
 from uuid import UUID
 
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
+from app.models.document import Document
 from app.models.document_extracted_block import DocumentExtractedBlock
 from app.models.requirement import Requirement, RequirementEvidence
 from app.schemas.requirements import RequirementExtractionResult
@@ -17,20 +19,45 @@ class RequirementPersistenceError(Exception):
     """Raised when extracted requirements cannot be persisted."""
 
 
+class RequirementClaimLostError(RequirementPersistenceError):
+    """Raised when a worker no longer owns the processing claim."""
+
+
 def persist_extraction_result(
     db: Session,
     result: RequirementExtractionResult,
+    claim_token: UUID,
 ) -> int:
     """
     Atomically replace persisted requirements for a document.
 
-    Existing requirements are replaced only when the complete new
-    extraction result passes evidence validation and is persisted.
+    Validate the worker claim and all evidence before replacing existing
+    requirements. Ownership validation and replacement share one transaction.
     """
 
     document_id = result.document_id
 
     try:
+        # Lock and validate the document claim before modifying requirements.
+        document = db.scalar(
+            select(Document)
+            .where(Document.id == document_id)
+            .with_for_update()
+        )
+
+        now = datetime.now(timezone.utc)
+
+        if (
+            document is None
+            or document.requirement_processing_status != "processing"
+            or document.requirement_processing_claim_token != claim_token
+            or document.requirement_processing_lease_until is None
+            or document.requirement_processing_lease_until <= now
+        ):
+            raise RequirementClaimLostError(
+                "Worker no longer owns a valid requirement processing claim."
+            )
+
         # Collect every referenced source block.
         evidence_items = [
             evidence

@@ -50,12 +50,13 @@ def main() -> None:
                     batch_size=BATCH_SIZE,
                 )
 
-            if result["completed"] or result["failed"]:
+            if any(result.values()):
                 logger.info(
                     "Requirement processing batch finished: "
-                    "completed=%s failed=%s",
+                    "completed=%s failed=%s retry_scheduled=%s",
                     result["completed"],
                     result["failed"],
+                    result["retry_scheduled"],
                 )
 
         except Exception:

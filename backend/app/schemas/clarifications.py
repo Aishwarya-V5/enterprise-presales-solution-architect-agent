@@ -51,3 +51,10 @@ class ClarificationAnswerResponse(BaseModel):
     recorded_at: datetime
 
     model_config = {"from_attributes": True}
+
+class ClarificationGenerationResponse(BaseModel):
+    document_id: UUID
+    total_generated: int = Field(ge=0)
+    questions: list[ClarificationQuestionResponse] = Field(
+        default_factory=list
+    )

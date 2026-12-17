@@ -21,6 +21,18 @@ from app.dependencies.authentication import get_current_user
 from app.models.document import Document
 from app.models.user import User
 
+from sqlalchemy.orm import Session, selectinload
+
+from app.schemas.clarifications import ClarificationGenerationResponse
+from app.services.clarification_generation_service import (
+    ClarificationEvidence,
+    generate_clarification_draft,
+)
+from app.services.clarification_persistence_service import (
+    ClarificationPersistenceError,
+    persist_clarification_draft,
+)
+
 from app.services.document_storage import (
     DocumentStorageError,
     EmptyUploadError,
@@ -491,4 +503,116 @@ def get_document_requirement_review(
     return review_requirements(
         document_id=document_id,
         requirements=requirements,
+    )
+
+@router.post(
+    "/{document_id}/clarifications/generate",
+    response_model=ClarificationGenerationResponse,
+    status_code=status.HTTP_200_OK,
+)
+def generate_document_clarifications(
+    document_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> ClarificationGenerationResponse:
+    """
+    Generate and persist draft clarification questions.
+
+    Only requirements explicitly flagged for clarification are considered.
+    Every generated question retains links to its original evidence.
+    """
+
+    document = (
+        db.query(Document)
+        .filter(Document.id == document_id)
+        .first()
+    )
+
+    if document is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found.",
+        )
+
+    try:
+        require_project_permission(
+            db=db,
+            project_id=document.project_id,
+            user_id=current_user.id,
+            permission="create_document",
+        )
+
+    except ProjectNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found.",
+        ) from None
+
+    except ProjectAccessDeniedError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to generate clarifications.",
+        ) from None
+
+    if document.requirement_processing_status != "ready":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Requirement extraction is not complete.",
+        )
+
+    requirements = (
+        db.query(Requirement)
+        .options(selectinload(Requirement.evidence))
+        .filter(Requirement.document_id == document_id)
+        .order_by(Requirement.requirement_id.asc())
+        .all()
+    )
+
+    generated_questions = []
+
+    for requirement in requirements:
+        evidence = [
+            ClarificationEvidence(
+                evidence_id=item.id,
+                block_id=item.block_id,
+                block_sequence=item.block_sequence,
+                quoted_text=item.quoted_text,
+            )
+            for item in requirement.evidence
+        ]
+
+        draft = generate_clarification_draft(
+            requirement=requirement,
+            evidence=evidence,
+        )
+
+        if draft is None:
+            continue
+
+        try:
+            question = persist_clarification_draft(
+                db=db,
+                document_id=document_id,
+                draft=draft,
+                created_by=current_user.id,
+            )
+
+        except ClarificationPersistenceError:
+            logger.exception(
+                "Unable to persist clarification for document_id=%s "
+                "requirement_id=%s",
+                document_id,
+                requirement.id,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Unable to persist generated clarification questions.",
+            ) from None
+
+        generated_questions.append(question)
+
+    return ClarificationGenerationResponse(
+        document_id=document_id,
+        total_generated=len(generated_questions),
+        questions=generated_questions,
     )

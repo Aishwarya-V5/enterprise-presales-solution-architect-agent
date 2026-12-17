@@ -28,10 +28,13 @@ class RequirementProcessingError(Exception):
 def process_document_requirements(
     db: Session,
     document_id: UUID,
+    claim_token: UUID,
 ) -> RequirementExtractionResult:
     """
-    Load extracted blocks, extract requirements, validate evidence,
-    deduplicate requirements, and persist the final result.
+    Extract, validate, and persist requirements for a document.
+
+    The claim token is forwarded to persistence to ensure that only
+    the current worker can commit extracted requirements.
     """
 
     try:
@@ -72,17 +75,17 @@ def process_document_requirements(
                 "Requirement extractor returned an invalid result."
             )
 
-        persisted_count = persist_extraction_result(
+        persist_extraction_result(
             db=db,
             result=result,
+            claim_token=claim_token,
         )
 
         logger.info(
             "Requirement processing completed: "
-            "document_id=%s extracted=%d persisted=%d",
+            "document_id=%s extracted=%d",
             document_id,
             result.total_requirements,
-            persisted_count,
         )
 
         return result

@@ -1,4 +1,5 @@
 
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
@@ -57,6 +58,9 @@ def persistence_context():
         db.add(project)
         db.flush()
 
+        claim_token = uuid4()
+        now = datetime.now(timezone.utc)
+
         document = Document(
             project_id=project.id,
             uploaded_by=user.id,
@@ -65,6 +69,13 @@ def persistence_context():
             content_type="application/pdf",
             file_size_bytes=100,
             checksum_sha256=uuid4().hex + uuid4().hex,
+            requirement_processing_status="processing",
+            requirement_processing_attempts=1,
+            requirement_processing_claim_token=claim_token,
+            requirement_processing_started_at=now,
+            requirement_processing_lease_until=(
+                now + timedelta(minutes=5)
+            ),
         )
         db.add(document)
         db.flush()
@@ -86,6 +97,7 @@ def persistence_context():
         yield {
             "document_id": document.id,
             "block_id": block.id,
+            "claim_token": claim_token,
             "db": db,
         }
 
@@ -139,10 +151,15 @@ def test_successful_requirement_persistence(persistence_context):
     db = persistence_context["db"]
     document_id = persistence_context["document_id"]
     block_id = persistence_context["block_id"]
+    claim_token = persistence_context["claim_token"]
 
     result = create_result(document_id, block_id)
 
-    count = persist_extraction_result(db, result)
+    count = persist_extraction_result(
+        db,
+        result,
+        claim_token,
+    )
 
     assert count == 1
 
@@ -177,10 +194,15 @@ def test_reextraction_replaces_existing_requirements(
     db = persistence_context["db"]
     document_id = persistence_context["document_id"]
     block_id = persistence_context["block_id"]
+    claim_token = persistence_context["claim_token"]
 
     first_result = create_result(document_id, block_id)
 
-    persist_extraction_result(db, first_result)
+    persist_extraction_result(
+        db,
+        first_result,
+        claim_token,
+    )
 
     second_result = create_result(
         document_id,
@@ -188,7 +210,11 @@ def test_reextraction_replaces_existing_requirements(
         requirement_id="REQ-001",
     )
 
-    count = persist_extraction_result(db, second_result)
+    count = persist_extraction_result(
+        db,
+        second_result,
+        claim_token,
+    )
 
     requirements = db.scalars(
         select(Requirement).where(
@@ -211,6 +237,7 @@ def test_reextraction_replaces_existing_requirements(
 def test_invalid_evidence_is_rejected(persistence_context):
     db = persistence_context["db"]
     document_id = persistence_context["document_id"]
+    claim_token = persistence_context["claim_token"]
 
     result = create_result(
         document_id,
@@ -218,7 +245,11 @@ def test_invalid_evidence_is_rejected(persistence_context):
     )
 
     with pytest.raises(RequirementPersistenceError):
-        persist_extraction_result(db, result)
+        persist_extraction_result(
+            db,
+            result,
+            claim_token,
+        )
 
     requirements = db.scalars(
         select(Requirement).where(
@@ -236,10 +267,15 @@ def test_failed_commit_rolls_back_replacement(
     db = persistence_context["db"]
     document_id = persistence_context["document_id"]
     block_id = persistence_context["block_id"]
+    claim_token = persistence_context["claim_token"]
 
     original_result = create_result(document_id, block_id)
 
-    persist_extraction_result(db, original_result)
+    persist_extraction_result(
+        db,
+        original_result,
+        claim_token,
+    )
 
     original_requirement = db.scalar(
         select(Requirement).where(
@@ -260,7 +296,11 @@ def test_failed_commit_rolls_back_replacement(
     monkeypatch.setattr(db, "commit", fail_commit)
 
     with pytest.raises(RequirementPersistenceError):
-        persist_extraction_result(db, replacement_result)
+        persist_extraction_result(
+            db,
+            replacement_result,
+            claim_token,
+        )
 
     db.expire_all()
 
