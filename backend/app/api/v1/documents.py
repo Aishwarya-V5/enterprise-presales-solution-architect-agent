@@ -40,6 +40,11 @@ from app.services.permission_service import (
     require_project_permission,
 )
 from app.schemas.documents import DocumentResponse
+from app.models.requirement import Requirement
+
+from app.schemas.requirement_review import RequirementReviewResult
+
+from app.services.requirement_review_service import review_requirements
 
 import logging
 
@@ -419,3 +424,71 @@ def delete_document(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Unable to complete document deletion.",
         ) from None
+
+@router.get(
+    "/{document_id}/requirement-review",
+    response_model=RequirementReviewResult,
+    status_code=status.HTTP_200_OK,
+)
+def get_document_requirement_review(
+    document_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> RequirementReviewResult:
+    """
+    Review extracted requirements for ambiguity, missing measurements,
+    potential domain mismatches, and other quality issues.
+
+    This endpoint is read-only. It does not modify extracted requirements
+    or their evidence.
+    """
+
+    document = (
+        db.query(Document)
+        .filter(Document.id == document_id)
+        .first()
+    )
+
+    if document is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found.",
+        )
+
+    try:
+        require_project_permission(
+            db=db,
+            project_id=document.project_id,
+            user_id=current_user.id,
+            permission="view",
+        )
+
+    except ProjectNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found.",
+        ) from None
+
+    except ProjectAccessDeniedError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to view this document.",
+        ) from None
+
+    if document.requirement_processing_status != "ready":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Requirement extraction is not complete.",
+        )
+
+    requirements = (
+        db.query(Requirement)
+        .filter(Requirement.document_id == document_id)
+        .order_by(Requirement.requirement_id.asc())
+        .all()
+    )
+
+    return review_requirements(
+        document_id=document_id,
+        requirements=requirements,
+    )

@@ -13,6 +13,11 @@ from app.models.document_permission import DocumentPermission
 from app.models.document_deletion_job import DocumentDeletionJob
 from app.models.document_extracted_block import DocumentExtractedBlock
 from app.models.requirement import Requirement, RequirementEvidence
+from app.models.clarification_question import ClarificationQuestion
+from app.models.clarification_question_evidence import (
+    ClarificationQuestionEvidence,
+)
+from app.models.clarification_answer import ClarificationAnswer
 
 __all__ = [
     "User",
@@ -29,5 +34,8 @@ __all__ = [
     "DocumentDeletionJob",
     "DocumentExtractedBlock",
     "Requirement",
-    "RequirementEvidence"
+    "RequirementEvidence",
+    "ClarificationQuestion",
+    "ClarificationQuestionEvidence",
+    "ClarificationAnswer"
 ]

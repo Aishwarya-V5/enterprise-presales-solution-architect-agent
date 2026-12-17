@@ -26,6 +26,11 @@ class Requirement(Base):
             "requirement_id",
             name="uq_requirement_document_requirement_id",
         ),
+        UniqueConstraint(
+            "document_id",
+            "id",
+            name="uq_requirement_document_id_id",
+        ),
         CheckConstraint(
             "confidence >= 0 AND confidence <= 1",
             name="ck_requirement_confidence_range",
