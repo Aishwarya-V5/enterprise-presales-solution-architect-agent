@@ -55,8 +55,19 @@ from app.schemas.documents import DocumentResponse
 from app.models.requirement import Requirement
 
 from app.schemas.requirement_review import RequirementReviewResult
-
+from app.schemas.clarifications import ClarificationEvidenceResponse
 from app.services.requirement_review_service import review_requirements
+from app.schemas.clarifications import ClarificationListItemResponse
+from app.services.clarification_service import (
+    list_document_clarifications,
+)
+from app.schemas.clarifications import (
+    ClarificationManualCreate,
+    ClarificationQuestionResponse,
+)
+from app.services.clarification_service import (
+    create_manual_clarification,
+)
 
 import logging
 
@@ -616,3 +627,127 @@ def generate_document_clarifications(
         total_generated=len(generated_questions),
         questions=generated_questions,
     )
+
+
+@router.get(
+    "/{document_id}/clarifications",
+    response_model=list[ClarificationListItemResponse],
+    status_code=status.HTTP_200_OK,
+)
+def get_document_clarifications(
+    document_id: UUID,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> list[ClarificationListItemResponse]:
+    """List clarification questions with evidence and answer history."""
+
+    document = (
+        db.query(Document)
+        .filter(Document.id == document_id)
+        .first()
+    )
+
+    if document is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found.",
+        )
+
+    try:
+        require_project_permission(
+            db=db,
+            project_id=document.project_id,
+            user_id=current_user.id,
+            permission="view",
+        )
+
+    except (ProjectNotFoundError, ProjectAccessDeniedError):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found.",
+        ) from None
+
+    questions = list_document_clarifications(
+        db=db,
+        document_id=document_id,
+        offset=offset,
+        limit=limit,
+    )
+
+    return [
+        ClarificationListItemResponse(
+            id=question.id,
+            document_id=question.document_id,
+            requirement_id=question.requirement_id,
+            question=question.question,
+            reason=question.reason,
+            source=question.source,
+            status=question.status,
+            created_by=question.created_by,
+            approved_by=question.approved_by,
+            approved_at=question.approved_at,
+            created_at=question.created_at,
+            updated_at=question.updated_at,
+            evidence=[
+                ClarificationEvidenceResponse(
+                    evidence_id=link.evidence.id,
+                    block_id=link.evidence.block_id,
+                    block_sequence=link.evidence.block_sequence,
+                    quoted_text=link.evidence.quoted_text,
+                )
+                for link in question.evidence
+            ],
+            answers=question.answers,
+        )
+        for question in questions
+    ]
+
+@router.post(
+    "/{document_id}/clarifications",
+    response_model=ClarificationQuestionResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_manual_document_clarification(
+    document_id: UUID,
+    payload: ClarificationManualCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    document = db.get(Document, document_id)
+
+    if document is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found.",
+        )
+
+    try:
+        require_project_permission(
+            db,
+            document.project_id,
+            current_user.id,
+            "create_document",
+        )
+    except PermissionError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to create clarifications.",
+        )
+
+    try:
+        return create_manual_clarification(
+            db,
+            document_id=document_id,
+            requirement_id=payload.requirement_id,
+            question=payload.question,
+            reason=payload.reason,
+            created_by=current_user.id,
+        )
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        )

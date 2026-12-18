@@ -33,6 +33,10 @@ class ClarificationQuestion(Base):
             "'answered', 'resolved', 'rejected')",
             name="ck_clarification_question_status",
         ),
+        CheckConstraint(
+            "source IN ('agent', 'architect')",
+            name="ck_clarification_question_source",
+        ),
         ForeignKeyConstraint(
             ["document_id", "requirement_id"],
             ["requirements.document_id", "requirements.id"],
@@ -84,6 +88,13 @@ class ClarificationQuestion(Base):
         nullable=False,
         default="draft",
         server_default="draft",
+    )
+
+    source: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="agent",
+        server_default="agent",
     )
 
     created_by: Mapped[uuid.UUID | None] = mapped_column(

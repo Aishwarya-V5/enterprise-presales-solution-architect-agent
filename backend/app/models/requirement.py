@@ -16,6 +16,11 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.base import Base
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from app.models.document_extracted_block import DocumentExtractedBlock
+
 
 class Requirement(Base):
     __tablename__ = "requirements"
@@ -103,3 +108,5 @@ class RequirementEvidence(Base):
     requirement: Mapped["Requirement"] = relationship(
         back_populates="evidence"
     )
+
+    block: Mapped["DocumentExtractedBlock"] = relationship()

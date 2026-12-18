@@ -18,6 +18,9 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from app.models.clarification_question import ClarificationQuestion
 
+if TYPE_CHECKING:
+    from app.models.requirement import RequirementEvidence
+
 class ClarificationQuestionEvidence(Base):
     __tablename__ = "clarification_question_evidence"
 
@@ -66,3 +69,5 @@ class ClarificationQuestionEvidence(Base):
     question: Mapped["ClarificationQuestion"] = relationship(
         back_populates="evidence",
     )
+
+    evidence: Mapped["RequirementEvidence"] = relationship()
