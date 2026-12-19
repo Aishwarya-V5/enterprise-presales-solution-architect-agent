@@ -4,13 +4,49 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from app.models.clarification_question import ClarificationQuestion
-from app.models.requirement import Requirement, RequirementEvidence
+from app.models.clarification_answer import ClarificationAnswer
 from app.models.clarification_question import ClarificationQuestion
 from app.models.requirement import Requirement, RequirementEvidence
 from app.models.clarification_question_evidence import (
     ClarificationQuestionEvidence,
 )
+from app.schemas.clarifications import ClarificationAnswerSource
+
+
+def record_clarification_answer(
+    db: Session,
+    *,
+    document_id: UUID,
+    clarification_id: UUID,
+    answer: str,
+    source: ClarificationAnswerSource,
+    recorded_by: UUID,
+) -> ClarificationAnswer | None:
+    """Append an answer if the question belongs to this document."""
+    try:
+        question_id = db.scalar(
+            select(ClarificationQuestion.id).where(
+                ClarificationQuestion.id == clarification_id,
+                ClarificationQuestion.document_id == document_id,
+            )
+        )
+        if question_id is None:
+            return None
+
+        record = ClarificationAnswer(
+            question_id=question_id,
+            answer=answer,
+            source=source,
+            recorded_by=recorded_by,
+        )
+        db.add(record)
+        db.commit()
+        db.refresh(record)
+        return record
+    except Exception:
+        db.rollback()
+        raise
+
 
 def list_document_clarifications(
     db: Session,

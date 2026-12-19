@@ -2,7 +2,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Index, Text, func
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, Text, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -16,6 +16,10 @@ class ClarificationAnswer(Base):
     __tablename__ = "clarification_answers"
 
     __table_args__ = (
+        CheckConstraint(
+            "source IN ('architect', 'customer')",
+            name="ck_clarification_answer_source",
+        ),
         Index(
             "ix_clarification_answers_question_id",
             "question_id",
@@ -39,6 +43,12 @@ class ClarificationAnswer(Base):
 
     answer: Mapped[str] = mapped_column(
         Text,
+        nullable=False,
+    )
+
+    source: Mapped[str] = mapped_column(
+        String(20),
+        server_default="architect",
         nullable=False,
     )
 

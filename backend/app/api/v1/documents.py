@@ -62,11 +62,14 @@ from app.services.clarification_service import (
     list_document_clarifications,
 )
 from app.schemas.clarifications import (
+    ClarificationAnswerCreate,
+    ClarificationAnswerResponse,
     ClarificationManualCreate,
     ClarificationQuestionResponse,
 )
 from app.services.clarification_service import (
     create_manual_clarification,
+    record_clarification_answer,
 )
 
 import logging
@@ -703,6 +706,49 @@ def get_document_clarifications(
         )
         for question in questions
     ]
+
+
+@router.post(
+    "/{document_id}/clarifications/{clarification_id}/answers",
+    response_model=ClarificationAnswerResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def record_document_clarification_answer(
+    document_id: UUID,
+    clarification_id: UUID,
+    payload: ClarificationAnswerCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> ClarificationAnswerResponse:
+    document = db.get(Document, document_id)
+    if document is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Document not found.")
+
+    try:
+        require_project_permission(
+            db, document.project_id, current_user.id, "create_document"
+        )
+    except ProjectNotFoundError:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Document not found.") from None
+    except ProjectAccessDeniedError:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "You do not have permission to record clarification answers.",
+        ) from None
+
+    record = record_clarification_answer(
+        db,
+        document_id=document_id,
+        clarification_id=clarification_id,
+        answer=payload.answer,
+        source=payload.source,
+        recorded_by=current_user.id,
+    )
+    if record is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Clarification not found.")
+
+    return ClarificationAnswerResponse.model_validate(record)
+
 
 @router.post(
     "/{document_id}/clarifications",

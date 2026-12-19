@@ -16,6 +16,7 @@ ClarificationStatus = Literal[
 ]
 
 ClarificationSource = Literal["agent", "architect"]
+ClarificationAnswerSource = Literal["architect", "customer"]
 
 
 class ClarificationQuestionCreate(BaseModel):
@@ -61,7 +62,8 @@ class ClarificationQuestionResponse(BaseModel):
 
 
 class ClarificationAnswerCreate(BaseModel):
-    answer: str = Field(min_length=1, max_length=10000)
+    answer: str = Field(min_length=1, max_length=10000, pattern=r"\S")
+    source: ClarificationAnswerSource
 
     model_config = ConfigDict(extra="forbid")
 
@@ -70,6 +72,7 @@ class ClarificationAnswerResponse(BaseModel):
     id: UUID
     question_id: UUID
     answer: str
+    source: ClarificationAnswerSource
     recorded_by: UUID
     recorded_at: datetime
 
