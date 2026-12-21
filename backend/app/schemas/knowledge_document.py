@@ -75,10 +75,12 @@ class KnowledgeEmbeddingProgress(BaseModel):
     model_name: str
     dimensions: int
     total_chunks: int
-    embedded_chunks: int
-    remaining_chunks: int
+    embedded_chunks: int = Field(description="All saved vectors including excluded passages")
+    excluded_chunks: int = Field(description="Contents listings skipped by search and embedding")
+    searchable_chunks: int = Field(description="Eligible passages with a saved vector")
+    remaining_chunks: int = Field(description="Eligible passages still awaiting embedding")
     processed_this_request: int = 0
-    status: Literal["requires_ingestion", "pending", "partial", "complete"]
+    status: Literal["requires_ingestion", "no_eligible_chunks", "pending", "partial", "complete"]
 
 
 class BulkEmbeddingStatus(BaseModel):

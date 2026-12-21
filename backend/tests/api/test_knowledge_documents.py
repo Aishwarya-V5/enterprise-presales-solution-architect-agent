@@ -1,3 +1,4 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -24,6 +25,7 @@ from app.models.document import Document
 from app.models.knowledge_document import KnowledgeDocumentVersion
 from app.models.knowledge_embedding import KnowledgeEmbedding
 from app.models.knowledge_ingestion import KnowledgeChunk, KnowledgeExtractedBlock
+from app.knowledge_search import search
 from app.models.organization import Organization
 from app.models.organization_member import OrganizationMember
 from app.models.project import Project
@@ -243,7 +245,10 @@ def test_ingestion_citations_and_repeat(api, extension, location):
         chunks = db.scalars(select(KnowledgeChunk).where(
             KnowledgeChunk.block_id == block.id
         ).order_by(KnowledgeChunk.start_offset)).all()
-        assert "".join(c.content for c in chunks) == block.content
+        assert chunks[0].start_offset == 0 and chunks[-1].end_offset == len(block.content)
+        for previous, current in zip(chunks, chunks[1:]):
+            assert current.start_offset == previous.end_offset - 200
+            assert previous.content[-200:] == current.content[:200]
         assert all(c.content == block.content[c.start_offset:c.end_offset] for c in chunks)
 
 
@@ -348,6 +353,119 @@ def test_embedding_batches_resume_and_stop(api, embedder):
     ).all()
     assert len(vectors) == 2
     assert list(vectors[0][:2]) == pytest.approx([0.6, 0.8])
+
+
+def test_rechunk_reuses_unchanged_vectors_and_replaces_only_changed(api, embedder, monkeypatch):
+    from app.services import knowledge_ingestion_service as service
+    client, path, db, *_ = api
+    data = client.post(path, data=FORM, files={"file": ("long.docx", sample_file("docx"))}).json()
+    endpoint = ingestion_url(path, data)
+    with monkeypatch.context() as patcher:
+        patcher.setattr(service, "CHUNK_OVERLAP", 0)
+        assert client.post(endpoint).status_code == 200
+    assert client.post(endpoint.removesuffix("ingestion") + "embeddings").status_code == 200
+    version = db.get(KnowledgeDocumentVersion, data["id"], with_for_update=True)
+    plan = service.rechunk_version(db, version)
+    assert plan["reused"] == 1 and plan["obsolete"] > 0
+    assert service.rechunk_version(db, version, apply=True) == plan
+    assert service.rechunk_version(db, version)["new"] == 0
+    vectors = db.scalars(select(KnowledgeEmbedding).join(KnowledgeChunk)
+                         .join(KnowledgeExtractedBlock)
+                         .where(KnowledgeExtractedBlock.version_id == version.id)).all()
+    assert len(vectors) == 1
+
+
+CONTENTS = "NAS . . . . . . \u00a0 21 SAN ........ 22 Security . . . . . 24"
+
+
+def set_test_passages(db, url, contents):
+    version_id = UUID(url.split("/")[-2])
+    blocks = db.scalars(select(KnowledgeExtractedBlock).where(
+        KnowledgeExtractedBlock.version_id == version_id
+    ).order_by(KnowledgeExtractedBlock.sequence)).all()
+    for block, content in zip(blocks, contents, strict=True):
+        block.content = content
+        chunk = db.scalar(select(KnowledgeChunk).where(KnowledgeChunk.block_id == block.id))
+        chunk.content = content
+        chunk.end_offset = len(content)
+    db.commit()
+    return version_id
+
+
+def test_contents_skipped_before_bulk_embedding(api, embedder):
+    client, path, db, *_ = api
+    url = embedding_url(client, path)
+    technical = "ACL 0... .... .... = Read .0.. .... .... = Write"
+    set_test_passages(db, url, [CONTENTS, technical])
+    status = client.get(url).json()
+    assert status["excluded_chunks"] == status["remaining_chunks"] == 1
+    bulk = url + "/bulk"
+    assert client.post(bulk + "?chunk_limit=2").json()["chunk_limit"] == 1
+    assert run_batch(bulk)
+    item, = embedder.call_args.kwargs["contents"]
+    assert item.parts[0].text.endswith(technical)
+    assert client.get(url).json()["status"] == "complete"
+
+
+def test_contents_only_never_calls_gemini(api, embedder):
+    client, path, db, *_ = api
+    url = embedding_url(client, path)
+    set_test_passages(db, url, [CONTENTS, CONTENTS])
+    status = client.post(url).json()
+    assert status["status"] == "no_eligible_chunks"
+    assert status["remaining_chunks"] == status["searchable_chunks"] == 0
+    assert client.post(url + "/bulk?chunk_limit=1").status_code == 409
+    embedder.assert_not_called()
+
+
+def test_hybrid_workspace_latest_metadata_and_isolation(api, organization, embedder):
+    client, path, db, *_ = api
+    team, _, _ = organization
+    workspace = UUID(path.split("/")[4])
+    def manual(base, vendor, name):
+        data = upload(client, base, sample_file("pdf"), metadata=json.dumps({
+            "attributes": {"vendors": [vendor], "domains": ["Storage"],
+                           "product_families": ["Arrays"], "product_models": [name]}
+        }))
+        version = data.json()
+        ingestion = ingestion_url(path if base.startswith(path) else team, version)
+        assert client.post(ingestion).status_code == 200
+        url = ingestion.removesuffix("ingestion") + "embeddings"
+        set_test_passages(db, url, [name + " storage", name + " capacity"])
+        return version, url
+
+    old, _ = manual(path, "A", "Old")
+    manual(f"{path}/{old['knowledge_document_id']}/versions", "A", "Alpha")
+    _, url = manual(path, "B", "Beta")
+    manual(team, "A", "Private")
+    def lookup(**filters):
+        return search(db, None, "storage", workspace_id=workspace, **filters)
+
+    assert {row.content for row in lookup()} == {"Alpha storage", "Beta storage"}
+    assert lookup(products=["Old"]) == []
+    assert lookup(vendors=["A"], products=["Beta"]) == []
+    assert lookup(vendors=["a"], domains=["storage"], products=["arrays"])[0].source["version"] == 2
+    assert lookup(products=["alpha"])[0].content == "Alpha storage"
+    embedder.assert_not_called()
+    assert client.post(url).status_code == 200
+    assert lookup()[0].content == "Beta storage"
+    assert lookup(limit=1)[0].distance is not None
+    embedder.side_effect = TimeoutError()
+    assert {r.content for r in lookup()} == {"Alpha storage", "Beta storage"}
+
+
+def test_existing_vectors_preserved_but_contents_not_retrieved(api, embedder):
+    client, path, db, *_ = api
+    url = embedding_url(client, path)
+    assert client.post(url).json()["embedded_chunks"] == 2
+    technical = "See section ........ 12 for NAS support. SAN provides block access."
+    version_id = set_test_passages(db, url, [CONTENTS, technical])
+    status = client.get(url).json()
+    assert status["embedded_chunks"] == status["total_chunks"] == 2
+    assert status["searchable_chunks"] == status["excluded_chunks"] == 1
+    assert status["remaining_chunks"] == 0
+    result, = search(db, version_id, "NAS and SAN")
+    assert result.content == technical
 
 
 def test_embedding_authorization_and_ingestion(api, organization, embedder):

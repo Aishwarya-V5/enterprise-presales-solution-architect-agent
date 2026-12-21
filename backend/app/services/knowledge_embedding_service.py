@@ -6,6 +6,7 @@ from app.models.knowledge_document import KnowledgeDocumentVersion
 from app.models.knowledge_embedding import EMBEDDING_DIMENSIONS, KnowledgeEmbedding
 from app.models.knowledge_ingestion import KnowledgeChunk, KnowledgeExtractedBlock
 from app.schemas.knowledge_document import KnowledgeEmbeddingProgress
+from app.services.knowledge_filter import eligible_chunk
 
 
 def _chunks(version_id, *columns):
@@ -24,19 +25,27 @@ def _chunks(version_id, *columns):
 def embedding_progress(
     db: Session, version: KnowledgeDocumentVersion, *, processed: int = 0
 ) -> KnowledgeEmbeddingProgress:
-    total, done = db.execute(_chunks(
-        version.id, func.count(KnowledgeChunk.id), func.count(KnowledgeEmbedding.chunk_id)
+    eligibility = _chunks(
+        version.id, KnowledgeEmbedding.chunk_id, eligible_chunk().label("eligible")
+    ).subquery()
+    total, done, eligible, searchable = db.execute(select(
+        func.count(), func.count(eligibility.c.chunk_id),
+        func.count().filter(eligibility.c.eligible),
+        func.count(eligibility.c.chunk_id).filter(eligibility.c.eligible),
     )).one()
     if not total:
         status = "requires_ingestion"
-    elif done == total:
+    elif not eligible:
+        status = "no_eligible_chunks"
+    elif searchable == eligible:
         status = "complete"
     else:
-        status = "partial" if done else "pending"
+        status = "partial" if searchable else "pending"
     return KnowledgeEmbeddingProgress(
         knowledge_document_id=version.knowledge_document_id, version_id=version.id,
         model_name=MODEL, dimensions=EMBEDDING_DIMENSIONS, total_chunks=total,
-        embedded_chunks=done, remaining_chunks=total - done,
+        embedded_chunks=done, remaining_chunks=eligible - searchable,
+        excluded_chunks=total - eligible, searchable_chunks=searchable,
         processed_this_request=processed, status=status,
     )
 
@@ -47,7 +56,7 @@ def embed_next_batch(
     """The caller locks the version for one bounded request and owns the commit."""
     rows = db.execute(
         _chunks(version.id, KnowledgeChunk.id, KnowledgeChunk.content)
-        .where(KnowledgeEmbedding.chunk_id.is_(None))
+        .where(KnowledgeEmbedding.chunk_id.is_(None), eligible_chunk())
         .order_by(KnowledgeExtractedBlock.sequence, KnowledgeChunk.start_offset)
         .limit(batch_size)
     ).all()

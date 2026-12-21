@@ -8,6 +8,28 @@ def test_table_spans_without_database_records():
     assert list(spans) == [TextSpan(0, 6, "A | B\n"), TextSpan(6, 11, "1 | 2")]
 
 
+@pytest.mark.parametrize("overlap", [1, 3, 7])
+def test_overlap_makes_progress(overlap):
+    text = "1234567 你好 world longtext"
+    spans = list(split_block_text(text, block_type="text", max_chars=8, overlap_chars=overlap))
+    assert spans[-1].end_offset == len(text)
+    for first, second in zip(spans, spans[1:]):
+        assert first.end_offset < second.end_offset
+        assert first.end_offset - second.start_offset == overlap
+        assert first.content[-overlap:] == second.content[:overlap]
+
+
+def test_table_overlap_repeats_complete_rows():
+    spans = split_block_text("aaa\nbbb\nccc\n", block_type="table", max_chars=8, overlap_chars=5)
+    assert [s.content for s in spans] == ["aaa\nbbb\n", "bbb\nccc\n"]
+
+
+@pytest.mark.parametrize("overlap", [-1, True, 8])
+def test_invalid_overlap(overlap):
+    with pytest.raises(ValueError):
+        list(split_block_text("text", block_type="text", max_chars=8, overlap_chars=overlap))
+
+
 def test_source_offsets_are_lossless():
     text = "ΩEM\n\n容量 🚀\r\n" + "x" * 24
     spans = list(split_block_text(text, block_type="text", max_chars=8))

@@ -3,7 +3,7 @@ from pathlib import Path
 from threading import Lock
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, insert, select
+from sqlalchemy import delete, func, insert, select
 from sqlalchemy.orm import Session
 
 from app.ingestion.chunking import split_block_text
@@ -21,6 +21,7 @@ class KnowledgeSourceError(Exception):
 # PyMuPDF must not run concurrently in multiple request threads.
 _pdf_lock = Lock()
 CHUNK_CHARS = 2000
+CHUNK_OVERLAP = 200
 BATCH_SIZE = 500
 
 
@@ -116,7 +117,8 @@ def ingest_version(
             block_type=block.block_type, content=block.content, source_location=location,
         ))
         for span in split_block_text(
-            block.content, block_type=block.block_type, max_chars=CHUNK_CHARS
+            block.content, block_type=block.block_type, max_chars=CHUNK_CHARS,
+            overlap_chars=CHUNK_OVERLAP,
         ):
             chunks.append(dict(
                 block_id=block_id, start_offset=span.start_offset,
@@ -126,3 +128,45 @@ def ingest_version(
                 flush_batch()
     flush_batch()
     return ingestion_status(db, version)
+
+
+def rechunk_version(db: Session, version: KnowledgeDocumentVersion, *, apply=False):
+    """Reconcile derived spans under a caller-held version lock, preserving exact matches."""
+    from app.models.knowledge_embedding_job import KnowledgeEmbeddingJob
+
+    job = db.get(KnowledgeEmbeddingJob, version.id)
+    if job and job.status in ("queued", "retrying"):
+        raise KnowledgeSourceError("Pause the active embedding job first.")
+    blocks = db.scalars(select(KnowledgeExtractedBlock).where(
+        KnowledgeExtractedBlock.version_id == version.id
+    ).order_by(KnowledgeExtractedBlock.sequence)).all()
+    if not blocks:
+        raise KnowledgeSourceError("Ingest the document first.")
+    old = {
+        (c.block_id, c.start_offset, c.end_offset, c.content): c.id
+        for c in db.scalars(select(KnowledgeChunk).join(KnowledgeExtractedBlock).where(
+            KnowledgeExtractedBlock.version_id == version.id
+        ))
+    }
+    existing = len(old)
+    additions = []
+    for block in blocks:
+        for span in split_block_text(
+            block.content, block_type=block.block_type, max_chars=CHUNK_CHARS,
+            overlap_chars=CHUNK_OVERLAP,
+        ):
+            if old.pop((block.id, *span), None) is None:
+                additions.append(dict(
+                    block_id=block.id, start_offset=span.start_offset,
+                    end_offset=span.end_offset, content=span.content,
+                ))
+    if apply:
+        # Removed spans cascade to their now-invalid vectors, within this transaction.
+        obsolete = list(old.values())
+        for start in range(0, len(obsolete), BATCH_SIZE):
+            db.execute(delete(KnowledgeChunk).where(
+                KnowledgeChunk.id.in_(obsolete[start:start + BATCH_SIZE])
+            ))
+        for start in range(0, len(additions), BATCH_SIZE):
+            db.execute(insert(KnowledgeChunk), additions[start:start + BATCH_SIZE])
+    return {"reused": existing - len(old), "obsolete": len(old), "new": len(additions)}

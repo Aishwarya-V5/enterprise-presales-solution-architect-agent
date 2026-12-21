@@ -40,17 +40,30 @@ def validate_chunk_limit(max_chars: int) -> None:
 
 
 def split_block_text(
-    content: str, *, block_type: BlockType, max_chars: int
+    content: str, *, block_type: BlockType, max_chars: int, overlap_chars: int = 0,
 ) -> Iterator[TextSpan]:
     """Yield exact source slices. Callers retain the source identity and location."""
     validate_chunk_limit(max_chars)
+    if type(overlap_chars) is not int or not 0 <= overlap_chars < max_chars:
+        raise ValueError("overlap_chars must be an integer from zero to max_chars - 1.")
     if block_type not in ("text", "table"):
         raise ValueError("Unsupported block type.")
     if not content or not content.strip():
         raise ValueError("Cannot index a blank block.")
 
     start = 0
+    previous_end = 0
     while start < len(content):
         end = _next_boundary(content, start, max_chars, table=block_type == "table")
+        if end <= previous_end or (block_type == "text" and end - start <= overlap_chars):
+            # A preferred separator inside the repeated prefix cannot end a new span.
+            end = min(start + max_chars, len(content))
         yield TextSpan(start, end, content[start:end])
-        start = end
+        if end == len(content):
+            break
+        previous_end = end
+        start = max(start + 1, end - overlap_chars)
+        if block_type == "table" and overlap_chars:
+            # Repeat complete rows only. Never start partway through a short row.
+            boundary = content.find("\n", start - 1, end)
+            start = boundary + 1 if boundary >= 0 else end
