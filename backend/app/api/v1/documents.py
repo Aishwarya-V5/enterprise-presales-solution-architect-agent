@@ -9,6 +9,7 @@ from fastapi import (
     File,
     HTTPException,
     Query,
+    Request,
     UploadFile,
     status,
 )
@@ -16,6 +17,7 @@ from fastapi.responses import FileResponse
 from app.core.storage import resolve_document_path
 from sqlalchemy.orm import Session
 
+from app.api.v1 import requirement_baselines
 from app.database.session import get_db
 from app.dependencies.authentication import get_current_user
 from app.models.document import Document
@@ -54,6 +56,17 @@ from app.services.permission_service import (
 from app.schemas.documents import DocumentResponse
 from app.models.requirement import Requirement
 
+from app.ai.services.requirement_reassessor import (
+    RequirementReassessmentError,
+    TransientRequirementReassessmentError,
+)
+from app.schemas.requirement_reassessment import RequirementReassessmentResult
+from app.services.requirement_reassessment_service import (
+    ReassessmentContextError,
+    ReassessmentDocumentNotFoundError,
+    ReassessmentNotReadyError,
+    reassess_document_requirements,
+)
 from app.schemas.requirement_review import RequirementReviewResult
 from app.schemas.clarifications import ClarificationEvidenceResponse
 from app.services.requirement_review_service import review_requirements
@@ -77,6 +90,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
+router.include_router(requirement_baselines.router)
 
 
 def validate_document_content(upload: UploadFile) -> str:
@@ -450,6 +464,65 @@ def delete_document(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Unable to complete document deletion.",
         ) from None
+
+async def _reject_reassessment_body(request: Request) -> None:
+    async for chunk in request.stream():
+        if chunk:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_CONTENT,
+                "Reassessment does not accept a request body.",
+            )
+
+
+@router.post(
+    "/{document_id}/requirements/reassess",
+    response_model=RequirementReassessmentResult,
+    status_code=status.HTTP_200_OK,
+)
+def reassess_requirements_for_document(
+    document_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    _empty_body: None = Depends(_reject_reassessment_body),
+) -> RequirementReassessmentResult:
+    """Reassess stored requirements using evidence and clarification history."""
+    document = db.get(Document, document_id)
+    if document is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Document not found.")
+
+    try:
+        require_project_permission(
+            db=db,
+            project_id=document.project_id,
+            user_id=current_user.id,
+            permission="create_document",
+        )
+        return reassess_document_requirements(db=db, document_id=document_id)
+    except (ProjectNotFoundError, ReassessmentDocumentNotFoundError):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Document not found.") from None
+    except ProjectAccessDeniedError:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "You do not have permission to reassess requirements.",
+        ) from None
+    except ReassessmentNotReadyError:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "Requirement extraction is not complete."
+        ) from None
+    except ReassessmentContextError:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "Invalid reassessment context."
+        ) from None
+    except TransientRequirementReassessmentError:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Requirement reassessment is temporarily unavailable.",
+        ) from None
+    except RequirementReassessmentError:
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY, "Requirement reassessment failed."
+        ) from None
+
 
 @router.get(
     "/{document_id}/requirement-review",

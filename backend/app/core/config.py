@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     # Gemini AI configuration
     GEMINI_API_KEY: SecretStr | None = None
     GEMINI_MODEL: str = "gemini-3.8-flash"
+    GEMINI_REASSESSMENT_FALLBACK_MODEL: str = "gemini-3.8-flash"
 
     # JWT authentication configuration
     JWT_SECRET_KEY: str
