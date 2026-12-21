@@ -9,6 +9,10 @@ from app.models.project_member import ProjectMember
 from app.models.chat_session import ChatSession
 from app.models.chat_message import ChatMessage
 from app.models.document import Document
+from app.models.knowledge_document import KnowledgeDocument, KnowledgeDocumentVersion
+from app.models.knowledge_ingestion import KnowledgeChunk, KnowledgeExtractedBlock
+from app.models.knowledge_embedding import KnowledgeEmbedding
+from app.models.knowledge_embedding_job import KnowledgeEmbeddingJob
 from app.models.document_permission import DocumentPermission
 from app.models.document_deletion_job import DocumentDeletionJob
 from app.models.document_extracted_block import DocumentExtractedBlock
@@ -31,6 +35,12 @@ __all__ = [
     "ChatSession",
     "ChatMessage",
     "Document",
+    "KnowledgeDocument",
+    "KnowledgeDocumentVersion",
+    "KnowledgeExtractedBlock",
+    "KnowledgeChunk",
+    "KnowledgeEmbedding",
+    "KnowledgeEmbeddingJob",
     "DocumentPermission",
     "DocumentDeletionJob",
     "DocumentExtractedBlock",

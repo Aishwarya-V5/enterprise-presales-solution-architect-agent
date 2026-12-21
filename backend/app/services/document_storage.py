@@ -53,7 +53,7 @@ class QuarantinedDocument:
     quarantine_path: Path
 
 
-async def save_upload(upload: UploadFile) -> StoredDocument:
+async def save_upload(upload: UploadFile, *, knowledge: bool = False) -> StoredDocument:
     """
     Stream an uploaded document to private storage.
 
@@ -68,9 +68,12 @@ async def save_upload(upload: UploadFile) -> StoredDocument:
             f"Unsupported file extension: {extension or 'missing'}"
         )
 
-    DOCUMENT_STORAGE_PATH.mkdir(parents=True, exist_ok=True)
-
-    storage_root = DOCUMENT_STORAGE_PATH.resolve()
+    # The shared Docker volume is persistent. Customer keys resolve only at its root.
+    root = DOCUMENT_STORAGE_PATH / "knowledge" if knowledge else DOCUMENT_STORAGE_PATH
+    root.mkdir(parents=True, exist_ok=True)
+    storage_root = root.resolve()
+    if knowledge and storage_root.parent != DOCUMENT_STORAGE_PATH.resolve():
+        raise DocumentStorageError("Invalid knowledge storage directory.")
 
     storage_key = f"{uuid4().hex}{extension}"
     final_path = (storage_root / storage_key).resolve()

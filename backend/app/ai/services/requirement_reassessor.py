@@ -1,6 +1,4 @@
 import logging
-import math
-import re
 from collections import Counter
 from random import uniform
 from time import monotonic, sleep
@@ -12,7 +10,7 @@ from google.genai import types
 from google.genai.errors import APIError
 from httpx import NetworkError, RemoteProtocolError, TimeoutException
 
-from app.ai.gemini_client import get_gemini_client, get_gemini_model
+from app.ai.gemini_client import get_gemini_client, get_gemini_model, retry_delay
 from app.core.config import get_settings
 from app.ai.prompts.requirement_reassessment import (
     REQUIREMENT_REASSESSMENT_SYSTEM_PROMPT,
@@ -130,24 +128,6 @@ def _validate_references(item: dict, assessment: RequirementAssessment) -> None:
             raise RequirementReassessmentError("Invalid conflict references.")
 
 
-def _retry_delay(error: APIError) -> int | None:
-    """Read numeric Retry-After or Google RetryInfo without logging the payload."""
-    headers = getattr(error.response, "headers", {})
-    hints = [headers.get("Retry-After")]
-    if isinstance(error.details, dict):
-        details = error.details.get("error", error.details)
-        if isinstance(details, dict) and isinstance(details.get("details"), list):
-            hints.extend(
-                item.get("retryDelay") for item in details["details"]
-                if isinstance(item, dict)
-            )
-    return max(
-        (math.ceil(float(value.removesuffix("s"))) for value in hints
-         if isinstance(value, str) and re.fullmatch(r"[0-9]{1,9}(?:[.][0-9]+)?s?", value)),
-        default=None,
-    )
-
-
 def _generate_batch(
     client: genai.Client, model_name: str, prompt: str, batch_number: int
 ) -> str | None:
@@ -180,7 +160,7 @@ def _generate_batch(
             code = exc.code
             if code not in (408, 429) and not 500 <= code < 600:
                 raise RequirementReassessmentError("Gemini rejected reassessment.") from None
-            hint = _retry_delay(exc)
+            hint = retry_delay(exc)
             reason = "provider"
         except (TimeoutError, TimeoutException, NetworkError, RemoteProtocolError) as exc:
             reason = type(exc).__name__

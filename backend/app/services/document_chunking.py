@@ -6,6 +6,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.ingestion.chunking import split_block_text, validate_chunk_limit
 from app.ingestion.schemas import BlockType, SourceLocation
 from app.models.document_extracted_block import DocumentExtractedBlock
 
@@ -31,26 +32,6 @@ class DocumentChunk(BaseModel):
         return self
 
 
-def _next_boundary(text: str, start: int, limit: int, *, table: bool) -> int:
-    end = start + limit
-    if end >= len(text):
-        return len(text)
-
-    # Tables use newline-delimited rows. Split within a row only if oversized.
-    if table:
-        newline = text.rfind("\n", start, end)
-        if newline >= start:
-            return newline + 1
-
-    # Prefer paragraphs, lines and words over cutting in the middle of a word.
-    minimum = start + limit // 2
-    for separator in ("\n\n", "\n", " "):
-        index = text.rfind(separator, minimum, end)
-        if index >= minimum:
-            return index + len(separator)
-    return end
-
-
 def chunk_document_blocks(
     blocks: Iterable[DocumentExtractedBlock],
     *,
@@ -58,8 +39,7 @@ def chunk_document_blocks(
     max_chars: int = 2000,
 ) -> list[DocumentChunk]:
     """Split loaded blocks without querying the database or altering source text."""
-    if type(max_chars) is not int or max_chars < 1:
-        raise ValueError("max_chars must be a positive integer.")
+    validate_chunk_limit(max_chars)
 
     chunks: list[DocumentChunk] = []
     seen_ids: set[UUID] = set()
@@ -71,15 +51,10 @@ def chunk_document_blocks(
             raise ValueError("Duplicate block ID or sequence.")
         seen_ids.add(block.id)
         seen_sequences.add(block.sequence)
-        if not block.content or not block.content.strip():
-            raise ValueError("Cannot index a blank block.")
-
         location = SourceLocation.model_validate(block.source_location)
-        start = 0
-        while start < len(block.content):
-            end = _next_boundary(
-                block.content, start, max_chars, table=block.block_type == "table"
-            )
+        for span in split_block_text(
+            block.content, block_type=block.block_type, max_chars=max_chars
+        ):
             chunks.append(
                 DocumentChunk(
                     document_id=document_id,
@@ -87,10 +62,9 @@ def chunk_document_blocks(
                     block_sequence=block.sequence,
                     block_type=block.block_type,
                     source_location=location.model_copy(deep=True),
-                    start_offset=start,
-                    end_offset=end,
-                    content=block.content[start:end],
+                    start_offset=span.start_offset,
+                    end_offset=span.end_offset,
+                    content=span.content,
                 )
             )
-            start = end
     return chunks

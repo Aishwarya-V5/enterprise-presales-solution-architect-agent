@@ -84,6 +84,22 @@ services:
         condition: service_healthy
     stop_grace_period: 30s
 
+  knowledge-embedding-worker:
+    build:
+      context: ../..
+      dockerfile: backend/Dockerfile
+    container_name: enterprise-presales-agent-knowledge-embedding-worker
+    restart: unless-stopped
+    command: ["python", "-m", "app.workers.knowledge_embedding_runner"]
+    env_file:
+      - ../../.env
+    volumes:
+      - ../../backend:/app/backend
+    depends_on:
+      db:
+        condition: service_healthy
+    stop_grace_period: 60s
+
   requirement-processing-worker:
     build:
       context: ../..
