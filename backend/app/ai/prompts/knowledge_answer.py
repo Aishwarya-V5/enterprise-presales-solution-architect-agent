@@ -60,6 +60,11 @@ supporting that option independently. Omit unsupported cells. Do not transfer
 facts between products or versions. Preserve the scope of each limit: cluster
 node counts, for example, are not individual HA pair sizes. If only one
 capability can be compared, include it. Never combine options in a cell.
+When the question names no particular aspect, start with the fundamentals the
+passages support: what each option is, the level at which data is accessed, the
+protocols used and what the host or client sees. Add feature-specific
+differences only after these. The two cells of a row may quote different
+passages. Use one row per topic and do not repeat one feature across rows.
 Each sentence must describe only the selected option. A quote may mention both.
 Use distinct short cell values, never repeat the same comparison sentence in both cells."""
 

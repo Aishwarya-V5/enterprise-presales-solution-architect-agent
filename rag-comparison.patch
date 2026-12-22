@@ -1,0 +1,199 @@
+diff --git a/backend/app/ai/prompts/knowledge_answer.py b/backend/app/ai/prompts/knowledge_answer.py
+index 50dd5c3..a2baa66 100644
+--- a/backend/app/ai/prompts/knowledge_answer.py
++++ b/backend/app/ai/prompts/knowledge_answer.py
+@@ -60,6 +60,11 @@ supporting that option independently. Omit unsupported cells. Do not transfer
+ facts between products or versions. Preserve the scope of each limit: cluster
+ node counts, for example, are not individual HA pair sizes. If only one
+ capability can be compared, include it. Never combine options in a cell.
++When the question names no particular aspect, start with the fundamentals the
++passages support: what each option is, the level at which data is accessed, the
++protocols used and what the host or client sees. Add feature-specific
++differences only after these. The two cells of a row may quote different
++passages. Use one row per topic and do not repeat one feature across rows.
+ Each sentence must describe only the selected option. A quote may mention both.
+ Use distinct short cell values, never repeat the same comparison sentence in both cells."""
+ 
+diff --git a/backend/app/services/knowledge_qa.py b/backend/app/services/knowledge_qa.py
+index a970b21..1090787 100644
+--- a/backend/app/services/knowledge_qa.py
++++ b/backend/app/services/knowledge_qa.py
+@@ -21,7 +21,7 @@ class State(TypedDict, total=False):
+ 
+ def ask(db, question, *, workspace_id=None, version_id=None, vendors=(), domains=(),
+         products=(), limit=5, adjacent=False, trace=None):
+-    """Use a single query embedding and at most one neighboring passage expansion."""
++    """Retrieve once (per side for broad comparisons) with at most one neighbor expansion."""
+     kind = intent(question)
+     options = comparison_options(question)
+     scope = _scope(version_id, workspace_id, vendors, domains, products)
+diff --git a/backend/app/services/knowledge_retrieval.py b/backend/app/services/knowledge_retrieval.py
+index 5c26c38..76cf986 100644
+--- a/backend/app/services/knowledge_retrieval.py
++++ b/backend/app/services/knowledge_retrieval.py
+@@ -11,7 +11,9 @@ from app.models.knowledge_document import KnowledgeDocumentVersion as Version
+ from app.models.knowledge_embedding import KnowledgeEmbedding as Embedding
+ from app.models.knowledge_ingestion import KnowledgeChunk as Chunk
+ from app.models.knowledge_ingestion import KnowledgeExtractedBlock as Block
+-from app.services.knowledge_intent import CUES, DETAIL_SUFFIX, comparison_query, evidence_bonus, intent, subjects
++from app.services.knowledge_intent import (
++    CUES, DETAIL_SUFFIX, comparison_options, comparison_query, evidence_bonus, intent, subjects,
++)
+ from app.services.knowledge_filter import eligible_chunk
+ 
+ 
+@@ -71,8 +73,82 @@ def _definition_patterns(words):
+     return direct, rf"\({subject}\)"
+ 
+ 
++_COMPARISON_WORDS = frozenset(
++    "compare comparison contrast differ differs difference differences key main major "
++    "technical point points detail detailed explain mention list show me in and between "
++    "vs versus".split()
++)
++_ACCESS_FACETS = "protocols hosts clients access data"
++
++
++def broad_comparison(question):
++    """Return both options when no aspect, such as "node limits", narrows the comparison."""
++    question = question.removesuffix(DETAIL_SUFFIX)
++    options = comparison_options(question)
++    if len(options) != 2:
++        return ()
++    names = {word for option in options for word in re.findall(r"[^\W_]+", option.lower())}
++    words = subjects(_keywords(comparison_query(question)))
++    extra = [w for w in words if w not in names | _COMPARISON_WORDS and not w.isdigit()]
++    return () if extra else options
++
++
++def _balanced(db, question, options, *, limit, comparison, trace, scope_args):
++    """
++    Give each side its own evidence before passages that mention both.
++
++    Ranking only paired mentions favours niche feature notes over the sections
++    that define each side.
++    """
++    def search(query, **kwargs):
++        return _rank(db, query, limit=limit, **scope_args, **kwargs)
++
++    definitions = [search(f"what is {option}") for option in options]
++    access = [search(f"{option} {_ACCESS_FACETS}", vector=False) for option in options]
++    paired = search(question, comparison=comparison, trace=trace)
++
++    hits, seen = [], set()
++
++    def take(hit):
++        identity = (hit.source["version_id"], " ".join(hit.content.split()))
++        if identity not in seen and len(hits) < limit:
++            seen.add(identity)
++            hits.append(hit)
++
++    # Keep about a fifth of the slots for direct contrasts.
++    per_side = max(1, (limit - max(1, limit // 5)) // 2)
++    queues = [iter([*definitions[i][:2], *access[i], *definitions[i][2:]]) for i in (0, 1)]
++    for _ in range(per_side):
++        for queue in queues:
++            for hit in queue:
++                before = len(hits)
++                take(hit)
++                if len(hits) > before:
++                    break
++    for hit in [*paired, *definitions[0], *definitions[1]]:
++        take(hit)
++    return hits
++
++
+ def retrieve(db, question, *, version_id=None, workspace_id=None, vendors=(),
+              domains=(), products=(), limit=3, comparison=None, adjacent=False, trace=None):
++    """Retrieve passages, balancing both sides of a broad comparison. Caller checks access."""
++    scope_args = dict(version_id=version_id, workspace_id=workspace_id, vendors=vendors,
++                      domains=domains, products=products)
++    options = broad_comparison(question) if comparison else ()
++    if options:
++        hits = _balanced(db, question, options, limit=limit, comparison=comparison,
++                         trace=trace, scope_args=scope_args)
++    else:
++        hits = _rank(db, question, limit=limit, comparison=comparison, trace=trace,
++                     **scope_args)
++    if not adjacent or not hits:
++        return hits
++    return expand_neighbors(db, hits, _scope(version_id, workspace_id, vendors, domains, products))
++
++
++def _rank(db, question, *, version_id=None, workspace_id=None, vendors=(),
++          domains=(), products=(), limit=3, comparison=None, trace=None, vector=True):
+     """Fuse independent keyword and cosine ranks. Caller checks workspace access."""
+     if not 1 <= limit <= 10:
+         raise ValueError("Expected 1 to 10 results.")
+@@ -143,7 +219,7 @@ def retrieve(db, question, *, version_id=None, workspace_id=None, vendors=(),
+ 
+     vectors = base.join(Embedding, and_(Embedding.chunk_id == Chunk.id,
+                                         Embedding.model_name == MODEL))
+-    if db.scalar(vectors.with_only_columns(Chunk.id).limit(1)) is not None:
++    if vector and db.scalar(vectors.with_only_columns(Chunk.id).limit(1)) is not None:
+         try:
+             distance = Embedding.embedding.cosine_distance(embed_query(question))
+         except EmbeddingError:
+@@ -174,10 +250,7 @@ def retrieve(db, question, *, version_id=None, workspace_id=None, vendors=(),
+         hits.append(Hit(row.content, source, getattr(row, "distance", None)))
+         if len(hits) == limit:
+             break
+-    if not adjacent or not hits:
+-        return hits
+-
+-    return expand_neighbors(db, hits, scope)
++    return hits
+ 
+ 
+ def expand_neighbors(db, hits, scope):
+diff --git a/backend/tests/ai/test_knowledge_balanced_comparison.py b/backend/tests/ai/test_knowledge_balanced_comparison.py
+new file mode 100644
+index 0000000..b921d17
+--- /dev/null
++++ b/backend/tests/ai/test_knowledge_balanced_comparison.py
+@@ -0,0 +1,45 @@
++import pytest
++
++from app.services import knowledge_retrieval as retrieval
++
++
++def _hit(name):
++    return retrieval.Hit(name, {"version_id": "v", "chunk_id": name}, None)
++
++
++@pytest.mark.parametrize("question", [
++    "4 differences between san and nas",
++    "difference between SAN and NAS",
++    "compare san vs nas in detail",
++    "difference between SAN and NAS Explain in detail.",
++])
++def test_broad_comparisons(question):
++    assert len(retrieval.broad_comparison(question)) == 2
++
++
++@pytest.mark.parametrize("question", [
++    "Compare SAN and NAS cluster node limits.",
++    "Compare NAS and SAN volume contents.",
++    "What is SAN?",
++])
++def test_narrow_questions_keep_paired_ranking(question):
++    assert retrieval.broad_comparison(question) == ()
++
++
++def test_each_side_gets_evidence_before_paired_notes(monkeypatch):
++    def fake_rank(db, query, **kwargs):
++        if kwargs.get("comparison"):
++            return [_hit(f"paired-{i}") for i in range(10)]
++        side = "san" if "san" in query.split() else "nas"
++        kind = "def" if query.startswith("what is") else "access"
++        return [_hit(f"{side}-{kind}-{i}") for i in range(10)]
++
++    monkeypatch.setattr(retrieval, "_rank", fake_rank)
++    hits = retrieval.retrieve(None, "4 differences between san and nas",
++                              version_id="v", limit=10, comparison="x")
++    names = [hit.content for hit in hits]
++    assert len(names) == 10
++    assert sum(n.startswith("san-") for n in names) == 4
++    assert sum(n.startswith("nas-") for n in names) == 4
++    assert sum(n.startswith("paired-") for n in names) == 2
++    assert {"san-def-0", "nas-def-0", "san-access-0", "nas-access-0"} <= set(names)

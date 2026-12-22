@@ -21,7 +21,7 @@ class State(TypedDict, total=False):
 
 def ask(db, question, *, workspace_id=None, version_id=None, vendors=(), domains=(),
         products=(), limit=5, adjacent=False, trace=None):
-    """Use a single query embedding and at most one neighboring passage expansion."""
+    """Retrieve once (per side for broad comparisons) with at most one neighbor expansion."""
     kind = intent(question)
     options = comparison_options(question)
     scope = _scope(version_id, workspace_id, vendors, domains, products)

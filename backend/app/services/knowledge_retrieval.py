@@ -11,7 +11,10 @@ from app.models.knowledge_document import KnowledgeDocumentVersion as Version
 from app.models.knowledge_embedding import KnowledgeEmbedding as Embedding
 from app.models.knowledge_ingestion import KnowledgeChunk as Chunk
 from app.models.knowledge_ingestion import KnowledgeExtractedBlock as Block
-from app.services.knowledge_intent import CUES, DETAIL_SUFFIX, comparison_query, evidence_bonus, intent, subjects
+from app.services.knowledge_intent import (
+    CUES, DETAIL_SUFFIX, comparison_options, comparison_query, evidence_bonus, intent, subjects,
+)
+from app.services import knowledge_rerank
 from app.services.knowledge_filter import eligible_chunk
 
 
@@ -71,10 +74,99 @@ def _definition_patterns(words):
     return direct, rf"\({subject}\)"
 
 
+_COMPARISON_WORDS = frozenset(
+    "compare comparison contrast differ differs difference differences key main major "
+    "technical point points detail detailed explain mention list show me in and between "
+    "vs versus".split()
+)
+_ACCESS_FACETS = "protocols hosts clients access data"
+
+
+def broad_comparison(question):
+    """Return both options when no aspect, such as "node limits", narrows the comparison."""
+    question = question.removesuffix(DETAIL_SUFFIX)
+    options = comparison_options(question)
+    if len(options) != 2:
+        return ()
+    names = {word for option in options for word in re.findall(r"[^\W_]+", option.lower())}
+    words = subjects(_keywords(comparison_query(question)))
+    extra = [w for w in words if w not in names | _COMPARISON_WORDS and not w.isdigit()]
+    return () if extra else options
+
+
+def _balanced(db, question, options, *, limit, comparison, trace, scope_args):
+    """
+    Give each side its own evidence before passages that mention both.
+
+    Ranking only paired mentions favours niche feature notes over the sections
+    that define each side.
+    """
+    def search(query, **kwargs):
+        return _rank(db, query, limit=limit, **scope_args, **kwargs)
+
+    definitions = [search(f"what is {option}") for option in options]
+    access = [search(f"{option} {_ACCESS_FACETS}", vector=False) for option in options]
+    paired = search(question, comparison=comparison, trace=trace)
+
+    hits, seen = [], set()
+
+    def take(hit):
+        identity = (hit.source["version_id"], " ".join(hit.content.split()))
+        if identity not in seen and len(hits) < limit:
+            seen.add(identity)
+            hits.append(hit)
+
+    # Keep about a fifth of the slots for direct contrasts.
+    per_side = max(1, (limit - max(1, limit // 5)) // 2)
+    queues = [iter([*definitions[i][:2], *access[i], *definitions[i][2:]]) for i in (0, 1)]
+    for _ in range(per_side):
+        for queue in queues:
+            for hit in queue:
+                before = len(hits)
+                take(hit)
+                if len(hits) > before:
+                    break
+    for hit in [*paired, *definitions[0], *definitions[1]]:
+        take(hit)
+    return hits
+
+
 def retrieve(db, question, *, version_id=None, workspace_id=None, vendors=(),
              domains=(), products=(), limit=3, comparison=None, adjacent=False, trace=None):
-    """Fuse independent keyword and cosine ranks. Caller checks workspace access."""
+    """Retrieve passages, balancing both sides of a broad comparison. Caller checks access."""
     if not 1 <= limit <= 10:
+        raise ValueError("Expected 1 to 10 results.")
+    scope_args = dict(version_id=version_id, workspace_id=workspace_id, vendors=vendors,
+                      domains=domains, products=products)
+    options = broad_comparison(question) if comparison else ()
+    if options:
+        hits = _balanced(db, question, options, limit=limit, comparison=comparison,
+                         trace=trace, scope_args=scope_args)
+    elif knowledge_rerank.enabled():
+        pool = _rank(db, question, limit=knowledge_rerank.POOL_SIZE, comparison=comparison,
+                     trace=trace, **scope_args)
+        ordered = knowledge_rerank.rerank(question, pool)
+        _reorder_trace(trace, ordered)
+        hits = ordered[:limit]
+    else:
+        hits = _rank(db, question, limit=limit, comparison=comparison, trace=trace,
+                     **scope_args)
+    if not adjacent or not hits:
+        return hits
+    return expand_neighbors(db, hits, _scope(version_id, workspace_id, vendors, domains, products))
+
+
+def _reorder_trace(trace, ordered):
+    """Make evaluation ranking metrics reflect the reranked order."""
+    if trace and "candidates" in trace:
+        position = {hit.source["chunk_id"]: i for i, hit in enumerate(ordered)}
+        trace["candidates"].sort(key=lambda c: position.get(c["id"], len(position)))
+
+
+def _rank(db, question, *, version_id=None, workspace_id=None, vendors=(),
+          domains=(), products=(), limit=3, comparison=None, trace=None, vector=True):
+    """Fuse independent keyword and cosine ranks. Caller checks workspace access."""
+    if not 1 <= limit <= knowledge_rerank.POOL_SIZE:
         raise ValueError("Expected 1 to 10 results.")
     scope = _scope(version_id, workspace_id, vendors, domains, products)
     base = (
@@ -143,7 +235,7 @@ def retrieve(db, question, *, version_id=None, workspace_id=None, vendors=(),
 
     vectors = base.join(Embedding, and_(Embedding.chunk_id == Chunk.id,
                                         Embedding.model_name == MODEL))
-    if db.scalar(vectors.with_only_columns(Chunk.id).limit(1)) is not None:
+    if vector and db.scalar(vectors.with_only_columns(Chunk.id).limit(1)) is not None:
         try:
             distance = Embedding.embedding.cosine_distance(embed_query(question))
         except EmbeddingError:
@@ -174,10 +266,7 @@ def retrieve(db, question, *, version_id=None, workspace_id=None, vendors=(),
         hits.append(Hit(row.content, source, getattr(row, "distance", None)))
         if len(hits) == limit:
             break
-    if not adjacent or not hits:
-        return hits
-
-    return expand_neighbors(db, hits, scope)
+    return hits
 
 
 def expand_neighbors(db, hits, scope):
