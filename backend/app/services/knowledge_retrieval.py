@@ -170,7 +170,8 @@ def _rank(db, question, *, version_id=None, workspace_id=None, vendors=(),
         raise ValueError("Expected 1 to 10 results.")
     scope = _scope(version_id, workspace_id, vendors, domains, products)
     base = (
-        select(Chunk.id, Chunk.content, Block.source_location, Version.version,
+        select(Chunk.id, Chunk.content, Block.source_location,
+               Block.extraction_metadata, Block.parser_version, Version.version,
                Version.id.label("version_id"), Document.id.label("document_id"))
         .select_from(Chunk).join(Block).join(Version).join(Document)
         .where(*scope, eligible_chunk())
@@ -261,7 +262,9 @@ def _rank(db, question, *, version_id=None, workspace_id=None, vendors=(),
         if identity in seen:
             continue
         seen.add(identity)
-        source = dict(row.source_location, version=row.version, version_id=str(row.version_id),
+        source_metadata = dict(row.extraction_metadata or {})
+        source = dict(row.source_location, **source_metadata,
+                      version=row.version, version_id=str(row.version_id),
                       document_id=str(row.document_id), chunk_id=str(row.id))
         hits.append(Hit(row.content, source, getattr(row, "distance", None)))
         if len(hits) == limit:
@@ -289,7 +292,8 @@ def expand_neighbors(db, hits, scope):
         ordered.c.chunk_id.in_(anchor_ids)
     ).subquery()
     neighbors = db.execute(
-        select(Chunk.id, Chunk.content, Block.source_location, Version.version,
+        select(Chunk.id, Chunk.content, Block.source_location,
+               Block.extraction_metadata, Block.parser_version, Version.version,
                Version.id.label("version_id"), Document.id.label("document_id"))
         .select_from(ordered)
         .join(anchors, and_(ordered.c.version_id == anchors.c.version_id,
@@ -305,8 +309,10 @@ def expand_neighbors(db, hits, scope):
         if str(row.id) in included:
             continue
         included.add(str(row.id))
+        source_metadata = dict(row.extraction_metadata or {})
         hits.append(Hit(row.content, dict(
-            row.source_location, version=row.version, version_id=str(row.version_id),
+            row.source_location, **source_metadata,
+            version=row.version, version_id=str(row.version_id),
             document_id=str(row.document_id), chunk_id=str(row.id), adjacent=True,
         ), None))
     return hits

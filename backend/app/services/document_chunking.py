@@ -53,7 +53,9 @@ def chunk_document_blocks(
         seen_sequences.add(block.sequence)
         location = SourceLocation.model_validate(block.source_location)
         for span in split_block_text(
-            block.content, block_type=block.block_type, max_chars=max_chars
+            block.content,
+            block_type="table" if block.block_type == "table" else "text",
+            max_chars=max_chars,
         ):
             chunks.append(
                 DocumentChunk(

@@ -80,11 +80,11 @@ def verified_path(version: KnowledgeDocumentVersion) -> Path:
 
 
 def ingest_version(
-    db: Session, version: KnowledgeDocumentVersion
+    db: Session, version: KnowledgeDocumentVersion, *, force: bool = False
 ) -> KnowledgeIngestionResponse:
     """Caller holds the version lock and owns the transaction."""
     current = ingestion_status(db, version)
-    if current.status == "ingested":
+    if current.status == "ingested" and not force:
         return current
 
     path = verified_path(version)
@@ -95,6 +95,32 @@ def ingest_version(
         parsed = parse_document(path)
     if not parsed.blocks:
         raise ValueError("No extractable content.")
+
+    existing_parser_versions = db.scalars(
+        select(KnowledgeExtractedBlock.parser_version).where(
+            KnowledgeExtractedBlock.version_id == version.id
+        ).distinct()
+    ).all()
+    if current.status == "ingested" and set(existing_parser_versions) == {parsed.parser_version}:
+        return current
+
+    if existing_parser_versions:
+        from app.models.knowledge_embedding_job import KnowledgeEmbeddingJob
+        active_job = db.scalar(
+            select(KnowledgeEmbeddingJob.id).where(
+                KnowledgeEmbeddingJob.version_id == version.id,
+                KnowledgeEmbeddingJob.status.in_(("queued", "retrying")),
+            )
+        )
+        if active_job is not None:
+            raise KnowledgeSourceError(
+                "Pause the active embedding job before re-ingesting this version."
+            )
+        db.execute(
+            delete(KnowledgeExtractedBlock).where(
+                KnowledgeExtractedBlock.version_id == version.id
+            )
+        )
 
     blocks, chunks = [], []
 
@@ -115,9 +141,19 @@ def ingest_version(
         blocks.append(dict(
             id=block_id, version_id=version.id, sequence=block.sequence,
             block_type=block.block_type, content=block.content, source_location=location,
+            parser_version=parsed.parser_version,
+            extraction_metadata={
+                **block.metadata.model_dump(mode="json", exclude_none=True),
+                "document_title": parsed.document_title,
+                "document_type": parsed.document_type,
+                "parser_version": parsed.parser_version,
+                "extraction_warnings": parsed.extraction_warnings,
+            },
         ))
         for span in split_block_text(
-            block.content, block_type=block.block_type, max_chars=CHUNK_CHARS,
+            block.content,
+            block_type="table" if block.block_type == "table" else "text",
+            max_chars=CHUNK_CHARS,
             overlap_chars=CHUNK_OVERLAP,
         ):
             chunks.append(dict(
@@ -152,7 +188,9 @@ def rechunk_version(db: Session, version: KnowledgeDocumentVersion, *, apply=Fal
     additions = []
     for block in blocks:
         for span in split_block_text(
-            block.content, block_type=block.block_type, max_chars=CHUNK_CHARS,
+            block.content,
+            block_type="table" if block.block_type == "table" else "text",
+            max_chars=CHUNK_CHARS,
             overlap_chars=CHUNK_OVERLAP,
         ):
             if old.pop((block.id, *span), None) is None:

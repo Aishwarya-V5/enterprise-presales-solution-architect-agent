@@ -242,6 +242,8 @@ def test_ingestion_citations_and_repeat(api, extension, location):
     for block in blocks:
         assert block.source_location["filename"] == name
         assert location in block.source_location
+        assert block.parser_version
+        assert block.extraction_metadata["parser_version"] == block.parser_version
         chunks = db.scalars(select(KnowledgeChunk).where(
             KnowledgeChunk.block_id == block.id
         ).order_by(KnowledgeChunk.start_offset)).all()
