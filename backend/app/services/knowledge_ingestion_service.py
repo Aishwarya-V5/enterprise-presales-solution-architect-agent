@@ -151,9 +151,7 @@ def ingest_version(
             },
         ))
         for span in split_block_text(
-            block.content,
-            block_type="table" if block.block_type == "table" else "text",
-            max_chars=CHUNK_CHARS,
+            block.content, block_type=block.block_type, max_chars=CHUNK_CHARS,
             overlap_chars=CHUNK_OVERLAP,
         ):
             chunks.append(dict(
@@ -188,9 +186,7 @@ def rechunk_version(db: Session, version: KnowledgeDocumentVersion, *, apply=Fal
     additions = []
     for block in blocks:
         for span in split_block_text(
-            block.content,
-            block_type="table" if block.block_type == "table" else "text",
-            max_chars=CHUNK_CHARS,
+            block.content, block_type=block.block_type, max_chars=CHUNK_CHARS,
             overlap_chars=CHUNK_OVERLAP,
         ):
             if old.pop((block.id, *span), None) is None:

@@ -1,0 +1,152 @@
+diff --git a/backend/app/services/knowledge_qa.py b/backend/app/services/knowledge_qa.py
+index 1090787..476ae1e 100644
+--- a/backend/app/services/knowledge_qa.py
++++ b/backend/app/services/knowledge_qa.py
+@@ -9,6 +9,8 @@ from app.ai.services.knowledge_answer import (
+     Answer, AnswerError, CitationError, counted_comparison, grounded_answer, requested_words, review_answer, supplement,
+ )
+ from app.services.knowledge_intent import comparison_options, comparison_pattern, intent, requested_differences
++from app.services.knowledge_intent import DETAIL_SUFFIX
++from app.services.knowledge_query import prepare_question
+ from app.services.knowledge_retrieval import Hit, _scope, expand_neighbors, retrieve
+ 
+ 
+@@ -22,9 +24,13 @@ class State(TypedDict, total=False):
+ def ask(db, question, *, workspace_id=None, version_id=None, vendors=(), domains=(),
+         products=(), limit=5, adjacent=False, trace=None):
+     """Retrieve once (per side for broad comparisons) with at most one neighbor expansion."""
++    scope = _scope(version_id, workspace_id, vendors, domains, products)
++    question = prepare_question(db, question, version_id=version_id, workspace_id=workspace_id)
++    wants_detail = question.endswith(DETAIL_SUFFIX)
++    if wants_detail:
++        limit = 10
+     kind = intent(question)
+     options = comparison_options(question)
+-    scope = _scope(version_id, workspace_id, vendors, domains, products)
+     detailed = kind not in {"definition", "explanation"} and not requested_words(question)
+ 
+     def lookup(state):
+diff --git a/backend/app/services/knowledge_query.py b/backend/app/services/knowledge_query.py
+new file mode 100644
+index 0000000..0ddbaca
+--- /dev/null
++++ b/backend/app/services/knowledge_query.py
+@@ -0,0 +1,76 @@
++"""Clean up a typed question before retrieval, without any model call."""
++
++import re
++from difflib import get_close_matches
++from uuid import UUID
++
++from sqlalchemy import text
++
++from app.services.knowledge_intent import DETAIL_SUFFIX
++
++_DETAIL_REQUEST = re.compile(
++    r"\b(?:in\s+(?:more\s+|full\s+)?(?:detail|detial|deatil|detal)s?|detailed|detialed|elaborate)\b",
++    re.I,
++)
++_HUNDREDS = {"one hundred": "100", "a hundred": "100", "hundred": "100",
++             "two hundred": "200", "three hundred": "300"}
++_LENGTH = re.compile(
++    r"\b(?:(?:in|within|around|about|under|using)\s+)?(?:(?:about|around|exactly)\s+)?"
++    r"([1-9]\d{0,2})[\s-]*(?:words?|wrods?|wods?)\b",
++    re.I,
++)
++# Words people type to ask a question. Manuals may not contain them.
++_REQUEST_WORDS = ("what", "explain", "describe", "difference", "between", "compare",
++                  "detail", "words", "configure", "create")
++
++
++def normalize_request(question: str) -> str:
++    """Put length and detail requests into the one form the answer path reads."""
++    for words, number in sorted(_HUNDREDS.items(), key=lambda item: -len(item[0])):
++        question = re.sub(rf"\b{words}(?=\s+words?\b)", number, question, flags=re.I)
++    question = _LENGTH.sub(r"in \1 words", question)
++    if _DETAIL_REQUEST.search(question) and not question.endswith(DETAIL_SUFFIX):
++        question = question.rstrip(" .?!") + "?" + DETAIL_SUFFIX
++    return question
++
++
++def correct_typos(question: str, vocabulary: dict[str, int]) -> str:
++    """Replace only words the manuals never use with a close word that they do use."""
++    known = set(vocabulary) | set(_REQUEST_WORDS)
++    by_frequency = sorted(known, key=lambda w: -vocabulary.get(w, 0))
++
++    def fix(match):
++        word = match[0]
++        lower = word.lower()
++        if lower in known or lower.rstrip("s") in known:
++            return word
++        close = get_close_matches(lower, by_frequency, n=1, cutoff=0.84)
++        return close[0] if close else word
++
++    # Skips short words, and anything containing digits such as model numbers.
++    return re.sub(r"\b[A-Za-z]{4,}\b", fix, question)
++
++
++def vocabulary(db, *, version_id=None, workspace_id=None) -> dict[str, int]:
++    """Words used in at least two passages of the authorized scope."""
++    column_name = "v.id" if version_id is not None else "d.workspace_id"
++    # ts_stat takes SQL as text. Parsing as UUID makes interpolation safe.
++    scope_id = UUID(str(version_id if version_id is not None else workspace_id))
++    passages = (
++        "SELECT to_tsvector('simple', c.content) FROM knowledge_chunks c "
++        "JOIN knowledge_extracted_blocks b ON b.id = c.block_id "
++        "JOIN knowledge_document_versions v ON v.id = b.version_id "
++        "JOIN knowledge_documents d ON d.id = v.knowledge_document_id "
++        f"WHERE {column_name} = '{scope_id}'"
++    )
++    rows = db.execute(
++        text("SELECT word, ndoc FROM ts_stat(:passages) WHERE ndoc >= 2"),
++        {"passages": passages},
++    )
++    return {word: count for word, count in rows if word.isalpha() and len(word) >= 4}
++
++
++def prepare_question(db, question: str, **scope) -> str:
++    if db is not None:
++        question = correct_typos(question, vocabulary(db, **scope))
++    return normalize_request(question)
+diff --git a/backend/tests/ai/test_knowledge_query.py b/backend/tests/ai/test_knowledge_query.py
+new file mode 100644
+index 0000000..3591915
+--- /dev/null
++++ b/backend/tests/ai/test_knowledge_query.py
+@@ -0,0 +1,36 @@
++import pytest
++
++from app.ai.services.knowledge_answer import requested_words
++from app.services.knowledge_intent import DETAIL_SUFFIX
++from app.services.knowledge_query import correct_typos, normalize_request
++
++VOCABULARY = {"snapmirror": 40, "replication": 30, "volume": 90, "storage": 80}
++
++
++def test_typos_are_fixed_from_the_manual_vocabulary():
++    assert correct_typos("explian snapmiror replicaton", VOCABULARY) == (
++        "explain snapmirror replication")
++
++
++def test_known_words_models_and_unknown_names_are_kept():
++    question = "volumes on A900 with Veeam"
++    assert correct_typos(question, VOCABULARY) == question
++
++
++@pytest.mark.parametrize("phrase", [
++    "in 100 words", "in hundred words", "within 100 words", "around 100 words",
++    "100-word", "in 100 wrods",
++])
++def test_length_requests(phrase):
++    assert requested_words(normalize_request(f"what is san {phrase}")) == 100
++
++
++@pytest.mark.parametrize("question", [
++    "explain san in detail", "explain san in detials", "give a detailed view of san",
++])
++def test_detail_requests(question):
++    assert normalize_request(question).endswith(DETAIL_SUFFIX)
++
++
++def test_plain_question_is_unchanged():
++    assert normalize_request("what is san?") == "what is san?"

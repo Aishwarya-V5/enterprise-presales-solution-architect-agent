@@ -9,6 +9,8 @@ from app.ai.services.knowledge_answer import (
     Answer, AnswerError, CitationError, counted_comparison, grounded_answer, requested_words, review_answer, supplement,
 )
 from app.services.knowledge_intent import comparison_options, comparison_pattern, intent, requested_differences
+from app.services.knowledge_intent import DETAIL_SUFFIX
+from app.services.knowledge_query import prepare_question
 from app.services.knowledge_retrieval import Hit, _scope, expand_neighbors, retrieve
 
 
@@ -22,9 +24,13 @@ class State(TypedDict, total=False):
 def ask(db, question, *, workspace_id=None, version_id=None, vendors=(), domains=(),
         products=(), limit=5, adjacent=False, trace=None):
     """Retrieve once (per side for broad comparisons) with at most one neighbor expansion."""
+    scope = _scope(version_id, workspace_id, vendors, domains, products)
+    question = prepare_question(db, question, version_id=version_id, workspace_id=workspace_id)
+    wants_detail = question.endswith(DETAIL_SUFFIX)
+    if wants_detail:
+        limit = 10
     kind = intent(question)
     options = comparison_options(question)
-    scope = _scope(version_id, workspace_id, vendors, domains, products)
     detailed = kind not in {"definition", "explanation"} and not requested_words(question)
 
     def lookup(state):

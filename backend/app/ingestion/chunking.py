@@ -46,15 +46,7 @@ def split_block_text(
     validate_chunk_limit(max_chars)
     if type(overlap_chars) is not int or not 0 <= overlap_chars < max_chars:
         raise ValueError("overlap_chars must be an integer from zero to max_chars - 1.")
-    if block_type not in (
-        "text",
-        "paragraph",
-        "heading",
-        "list",
-        "caption",
-        "figure_reference",
-        "table",
-    ):
+    if block_type not in ("text", "table"):
         raise ValueError("Unsupported block type.")
     if not content or not content.strip():
         raise ValueError("Cannot index a blank block.")
