@@ -454,6 +454,37 @@ def test_hybrid_workspace_latest_metadata_and_isolation(api, organization, embed
     assert {r.content for r in lookup()} == {"Alpha storage", "Beta storage"}
 
 
+def test_adjacent_passages_are_scoped_and_cited(api, organization, embedder):
+    client, path, db, *_ = api
+    team, _, _ = organization
+    workspace = UUID(path.split("/")[4])
+    version = upload(client, path, sample_file("pdf")).json()
+    assert client.post(ingestion_url(path, version)).status_code == 200
+    url = ingestion_url(path, version).removesuffix("ingestion") + "embeddings"
+    set_test_passages(db, url, ["Specific unique prerequisite", "Following setup details"])
+    other = upload(client, team, sample_file("pdf")).json()
+    assert client.post(ingestion_url(team, other)).status_code == 200
+    rows = search(db, None, "unique prerequisite", workspace_id=workspace, limit=1, adjacent=True)
+    assert [r.content for r in rows] == ["Specific unique prerequisite", "Following setup details"]
+    assert [r.source["page_number"] for r in rows] == [1, 2]
+    assert rows[1].source["adjacent"] is True
+    assert all(r.source["version_id"] == version["id"] for r in rows)
+
+
+def test_adjacent_does_not_cross_version(api, embedder):
+    client, path, db, *_ = api
+    first = upload(client, path, sample_file("pdf")).json()
+    assert client.post(ingestion_url(path, first)).status_code == 200
+    url = ingestion_url(path, first).removesuffix("ingestion") + "embeddings"
+    set_test_passages(db, url, ["Initial content", "Unique match final page"])
+    second = upload(client, path + "/" + first["knowledge_document_id"] + "/versions",
+                    sample_file("pdf")).json()
+    assert client.post(ingestion_url(path, second)).status_code == 200
+    rows = search(db, UUID(first["id"]), "unique match", limit=1, adjacent=True)
+    assert len(rows) == 2
+    assert all(row.source["version_id"] == first["id"] for row in rows)
+
+
 def test_existing_vectors_preserved_but_contents_not_retrieved(api, embedder):
     client, path, db, *_ = api
     url = embedding_url(client, path)
@@ -632,3 +663,60 @@ def test_bulk_retry_limit(api, embedder):
     assert not run_batch(bulk)
     assert client.get(bulk).json()["status"] == "failed"
     assert embedder.call_count == 5
+
+
+def test_knowledge_qa_access_and_sources(api, organization):
+    client, path, db, *_ = api
+    team, _, member = organization
+    db.delete(member)
+    db.commit()
+    body = {"question": "What is a switch?"}
+    with patch("app.api.v1.knowledge_documents.ask") as ask:
+        assert client.post(path + "/ask", json=body, headers={"Authorization": ""}).status_code == 401
+        assert client.post(team + "/ask", json=body).status_code == 403
+        assert client.post(path + "/ask", json=body | {"passages": ["fake"]}).status_code == 422
+        ask.assert_not_called()
+    from app.ai.services.knowledge_answer import Answer, Claim
+    from app.services.knowledge_retrieval import Hit
+    answer = Answer(claims=[Claim(sentence="A device.", quote="device", passage=1)])
+    with patch("app.api.v1.knowledge_documents.ask", return_value={
+        "answer": answer, "rows": [Hit("A device.", {"page_number": 3}, None)]
+    }) as ask:
+        result = client.post(path + "/ask", json=body)
+        assert result.status_code == 200
+        assert result.json()["sources"] == {"1": {"page_number": 3}}
+        assert ask.call_args.kwargs["workspace_id"] == UUID(path.split("/")[4])
+
+
+def test_focused_search_merges_worksheet_and_keeps_scope(api, organization):
+    client, path, db, *_ = api
+    team, _, _ = organization
+    for base, label in [(path, "NFS"), (team, "Private NFS")]:
+        version = upload(client, base, sample_file("pdf")).json()
+        url = ingestion_url(base, version)
+        assert client.post(url).status_code == 200
+        set_test_passages(db, url.removesuffix("ingestion") + "embeddings",
+                          [label + " configuration worksheet",
+                           label + " Parameters for access -name -address -port"])
+    trace = {}
+    rows = search(db, None, "What are the prerequisites for configuring NFS?",
+                  workspace_id=UUID(path.split("/")[4]), trace=trace)
+    assert len(rows) == len({row.source["chunk_id"] for row in rows}) == 2
+    assert "Parameters" in rows[0].content
+    assert all("Private" not in row.content for row in rows)
+    assert "focused" in trace["candidates"][0]["ranks"]
+    assert "NFS" not in json.dumps(trace)
+
+
+def test_definition_beats_repeated_mentions(api):
+    client, path, db, *_ = api
+    version = upload(client, path, sample_file("pdf")).json()
+    url = ingestion_url(path, version)
+    assert client.post(url).status_code == 200
+    definition = "Backup steps. A storage area network (SAN) consists of connected hosts and storage."
+    set_test_passages(db, url.removesuffix("ingestion") + "embeddings",
+                      ["SAN updates. SAN configuration. SAN releases. SAN backup.", definition])
+    trace = {}
+    rows = search(db, None, "what is san", workspace_id=UUID(path.split("/")[4]), trace=trace)
+    assert rows[0].content == definition
+    assert trace["candidates"][0]["ranks"]["definition"] == 1

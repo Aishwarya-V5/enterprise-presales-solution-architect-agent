@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from google.genai.errors import APIError
 
 from app.ai.services.knowledge_answer import AnswerError, answer_question, requested_words
 from app.knowledge_search import comparison_pattern, show_answer
@@ -162,3 +163,50 @@ def test_comparison_cells_with_missing_option(generate, capsys):
     output = capsys.readouterr().out
     assert "Capability | RouterA | RouterB" in output
     assert "Ports | Four [2] | Unknown" in output
+
+
+def test_transient_retry_then_success(generate, monkeypatch, caplog):
+    waits = []
+    monkeypatch.setattr("app.ai.services.knowledge_answer.sleep", waits.append)
+    generate.side_effect = [APIError(503, {"error": {"message": "private"}}), response(CLAIM)]
+    assert answer_question("Ports?", [r[0] for r in ROWS])[0].sentence == CLAIM["sentence"]
+    assert waits == [1] and generate.call_count == 2
+    assert "status=503" in caplog.text and "private" not in caplog.text
+
+
+def test_quota_hint_is_not_retried_early(generate, monkeypatch, caplog):
+    waits = []
+    monkeypatch.setattr("app.ai.services.knowledge_answer.sleep", waits.append)
+    generate.side_effect = APIError(429, {"error": {"message": "private",
+                                "details": [{"retryDelay": "120s"}]}})
+    with pytest.raises(AnswerError):
+        answer_question("Ports?", [r[0] for r in ROWS])
+    assert not waits and generate.call_count == 1
+    assert "status=429" in caplog.text and "private" not in caplog.text
+
+
+def test_invalid_json_and_citation_are_logged_without_content(generate, caplog):
+    generate.return_value.text = "private invalid json"
+    with pytest.raises(AnswerError):
+        answer_question("secret question", ["secret passage"])
+    assert "category=structured_output" in caplog.text
+    assert "private" not in caplog.text and "secret" not in caplog.text
+    generate.return_value.text = json.dumps({"claims": [CLAIM]})
+    with pytest.raises(AnswerError):
+        answer_question("secret question", ["secret passage"])
+    assert "category=citation" in caplog.text and "secret" not in caplog.text
+
+
+def test_retry_limit_and_permanent_failure(generate, monkeypatch):
+    waits = []
+    monkeypatch.setattr("app.ai.services.knowledge_answer.sleep", waits.append)
+    generate.side_effect = TimeoutError("private")
+    with pytest.raises(AnswerError):
+        answer_question("Ports?", [r[0] for r in ROWS])
+    assert generate.call_count == 3 and waits == [1, 2]
+    generate.reset_mock()
+    waits.clear()
+    generate.side_effect = APIError(400, {"error": {"message": "private"}})
+    with pytest.raises(AnswerError):
+        answer_question("Ports?", [r[0] for r in ROWS])
+    assert generate.call_count == 1 and waits == []

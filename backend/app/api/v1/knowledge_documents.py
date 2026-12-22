@@ -5,7 +5,10 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, UploadFile
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from app.ai.services.knowledge_answer import Answer, AnswerError, ComparisonAnswer
+from app.services.knowledge_qa import ask
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -68,6 +71,37 @@ def require_access(db: Session, workspace_id: UUID, user: User, *, upload: bool)
         raise HTTPException(404, "Workspace not found.")
     if not can_access_knowledge(db, workspace, user.id, upload=upload):
         raise HTTPException(403, "Knowledge access denied.")
+
+
+class KnowledgeQuestion(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    question: str = Field(min_length=1, max_length=2000)
+    top_k: int = Field(default=5, ge=1, le=10, strict=True)
+    adjacent: bool = False
+
+
+class KnowledgeResponse(BaseModel):
+    answer: ComparisonAnswer | Answer
+    sources: dict[int, dict]
+
+
+@router.post("/ask", responses={502: {"description": "Answer unavailable"},
+                                 503: {"description": "Embedding unavailable"}})
+def ask_knowledge(workspace_id: UUID, body: KnowledgeQuestion, db: DB,
+                  user: CurrentUser) -> KnowledgeResponse:
+    """Ask about latest workspace manuals. Passage numbers map to cited sources."""
+    require_access(db, workspace_id, user, upload=False)
+    try:
+        result = ask(db, body.question, workspace_id=workspace_id, limit=body.top_k,
+                     adjacent=body.adjacent)
+    except EmbeddingError:
+        raise HTTPException(503, "Knowledge search unavailable.") from None
+    except AnswerError:
+        raise HTTPException(502, "Unable to verify a knowledge answer.") from None
+    answer = result["answer"]
+    return KnowledgeResponse(answer=answer, sources={
+        claim.passage: result["rows"][claim.passage - 1].source for claim in answer.claims
+    })
 
 
 def version_metadata(

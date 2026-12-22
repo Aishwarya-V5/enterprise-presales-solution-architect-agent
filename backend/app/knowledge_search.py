@@ -1,6 +1,9 @@
 """Read-only hybrid search of a version or the latest documents in one workspace."""
 
 import argparse
+import json
+
+from app.services.knowledge_qa import ask
 import re
 from getpass import getpass
 from uuid import UUID
@@ -11,7 +14,7 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.ai.services.knowledge_embedder import EmbeddingError
-from app.ai.services.knowledge_answer import AnswerError, grounded_answer, requested_words
+from app.ai.services.knowledge_answer import AnswerError, counted_comparison, grounded_answer, requested_words
 from app.database.session import SessionLocal
 from app.dependencies.authentication import get_current_user
 from app.models.knowledge_document import KnowledgeDocument, KnowledgeDocumentVersion
@@ -19,6 +22,7 @@ from app.models.workspace import Workspace
 from app.services.knowledge_document_service import can_access_knowledge
 from app.services.knowledge_embedding_service import embedding_progress
 from app.services.knowledge_retrieval import retrieve
+from app.services.knowledge_intent import comparison_options, comparison_pattern, intent, resolve_question
 
 
 def authorize(db, version_id, token, workspace_id=None):
@@ -39,30 +43,6 @@ def authorize(db, version_id, token, workspace_id=None):
     if not row or not can_access_knowledge(db, row[1], user.id, upload=False):
         raise SystemExit("Version unavailable or access denied.")
     return row[0]
-
-
-def comparison_options(question: str) -> tuple[str, ...]:
-    match = re.search(
-        r"\b(?:compare|difference between|contrast)\s+"
-        r"([a-z0-9]{2,30}(?:\s*,\s*[a-z0-9]{2,30}){0,3}),?"
-        r"\s+(?:and|with|to|vs\.?|versus)\s+([a-z0-9]{2,30})\b",
-        question, re.I | re.ASCII,
-    )
-    if not match:
-        return ()
-    return tuple(dict.fromkeys([*re.split(r"\s*,\s*", match[1]), match[2]]))
-
-
-def comparison_pattern(question: str, *, postgres: bool = True) -> str | None:
-    """Identify simple two-term comparisons without passing user regex to SQL."""
-    options = comparison_options(question)
-    if len(options) != 2:
-        return None
-    a, b = options
-    # Prefer nearby descriptions over bare lists such as "A and B".
-    gap = r"[^.!?;()]{8,160}"
-    start, end = (r"\m", r"\M") if postgres else (r"\b", r"\b")
-    return rf"{start}{a}{end}{gap}{start}{b}{end}|{start}{b}{end}{gap}{start}{a}{end}"
 
 
 def search(db, version_id, question, **filters):
@@ -103,17 +83,23 @@ def show_comparison_excerpts(question, rows):
     return True
 
 
-def show_answer(question, rows):
+def show_answer(question, rows, answer=None):
     options = comparison_options(question)
     try:
-        answer = grounded_answer(question, [content for content, _, _ in rows], options=options)
+        if answer is None:
+            draft = grounded_answer(question, [content for content, _, _ in rows], options=options)
+            answer = counted_comparison(question, options, draft)
     except AnswerError as exc:
         print(f"{exc} Showing retrieved excerpts instead.")
         return show_comparison_excerpts(question, rows)
     claims = answer.claims
     if not claims:
-        if show_comparison_excerpts(question, rows):
+        if not answer.missing_topics and show_comparison_excerpts(question, rows):
             return True
+        if intent(question) == "procedure":
+            print("Configuration steps could not be verified in the retrieved passages.")
+        for topic in answer.missing_topics:
+            print(f"- {printable(topic)}")
         print("The retrieved passages don't contain enough evidence to answer that.")
         return True
     print()
@@ -130,7 +116,10 @@ def show_answer(question, rows):
         for aspect, values in table.items():
             print(aspect, *(" ".join(values.get(option, ["Unknown"])) for option in options),
                   sep=" | ")
-    elif "in a table" in question.lower() or "as a table" in question.lower():
+    elif intent(question) in {"prerequisites", "procedure"}:
+        for i, claim in enumerate(claims, 1):
+            print(f"{i}. {printable(claim.sentence)} [{claim.passage}]")
+    elif intent(question) == "specification" or "in a table" in question.lower() or "as a table" in question.lower():
         print("Finding | Source")
         print("--- | ---")
         for claim in claims:
@@ -163,12 +152,17 @@ def main():
     parser.add_argument("--vendor", action="append", default=[])
     parser.add_argument("--domain", action="append", default=[])
     parser.add_argument("--product", action="append", default=[], help="Product family or model")
-    parser.add_argument("--top-k", type=int, choices=range(1, 11), default=3)
+    parser.add_argument("--top-k", type=int, choices=range(1, 11), default=None)
+    parser.add_argument("--adjacent", action="store_true",
+                        help="Include passages immediately before and after each match.")
     parser.add_argument(
         "--ask", action="store_true",
         help="Send the retrieved passages to Gemini for an answer with citations.",
     )
+    parser.add_argument("--debug-retrieval", action="store_true",
+                        help="Show candidate ranks and context IDs without source text.")
     args = parser.parse_args()
+    args.top_k = args.top_k or (5 if args.ask else 3)
     version_id = args.version_id
     token = getpass("Access token (hidden, without Bearer): ").strip()
     with SessionLocal() as db:
@@ -181,7 +175,9 @@ def main():
                   f"{progress.total_chunks - progress.excluded_chunks} keyword-searchable passages")
     print("Questions may go to Gemini for embedding. Type exit to quit.")
     if args.ask:
-        print(f"Answer mode sends up to {args.top_k} retrieved passages to Gemini per question.")
+        max_passages = args.top_k * 3
+        print(f"Answer mode sends up to {max_passages} passages per request. Detailed answers may use review and one follow-up round.")
+    previous = None
     while True:
         question = input("Question> ").strip()
         if question.lower() in {"exit", "quit"}:
@@ -189,20 +185,52 @@ def main():
         if not 1 <= len(question) <= 2000:
             print("Enter 1 to 2000 characters.")
             continue
+        if args.ask:
+            if question.lower() == "/clear":
+                previous = None
+                print("Previous question cleared.")
+                continue
+            resolved = resolve_question(question, previous)
+            if resolved is None:
+                print("Which topic would you like me to explain?")
+                continue
+            if resolved != question:
+                print(f"Using question: {printable(resolved)}")
+            question = resolved
+            previous = None
         try:
             with SessionLocal() as db:
                 authorize(db, version_id, token, args.workspace)
-                rows = search(db, version_id, question, workspace_id=args.workspace,
-                              vendors=args.vendor, domains=args.domain,
-                              products=args.product, limit=args.top_k)
+                trace = {} if args.debug_retrieval else None
+                filters = dict(workspace_id=args.workspace, vendors=args.vendor,
+                               domains=args.domain, products=args.product, limit=args.top_k,
+                               adjacent=args.adjacent, trace=trace)
+                if args.ask:
+                    result = ask(db, question, version_id=version_id, **filters)
+                    rows = result["rows"]
+                else:
+                    rows = search(db, version_id, question, **filters)
+                if trace is not None:
+                    trace["selected"] = [r.source["chunk_id"] for r in rows]
+                    print(json.dumps(trace))
+        except AnswerError as exc:
+            print(exc)
+            rows = getattr(exc, "rows", [])
+            if not rows or show_comparison_excerpts(question, rows):
+                continue
+            print("Showing retrieved excerpts instead.")
+            result = None
         except EmbeddingError:
             print("Could not embed this question. Try again later.")
             continue
         if not rows:
             print("No matching passages in this scope.")
             continue
-        if args.ask and show_answer(question, rows):
-            continue
+        if args.ask and result:
+            if result["answer"].claims:
+                previous = question
+            if show_answer(question, rows, result["answer"]):
+                continue
         for rank, (content, source, distance) in enumerate(rows, 1):
             score = "keyword match" if distance is None else f"similarity {1-distance:.4f}"
             print(f"\n{rank}. {printable(source['filename'])} | {location_text(source)} | {score}")

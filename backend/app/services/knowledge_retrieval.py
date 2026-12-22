@@ -3,7 +3,7 @@
 import re
 from typing import NamedTuple
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import Integer, and_, func, or_, select
 
 from app.ai.services.knowledge_embedder import MODEL, EmbeddingError, embed_query
 from app.models.knowledge_document import KnowledgeDocument as Document
@@ -11,6 +11,7 @@ from app.models.knowledge_document import KnowledgeDocumentVersion as Version
 from app.models.knowledge_embedding import KnowledgeEmbedding as Embedding
 from app.models.knowledge_ingestion import KnowledgeChunk as Chunk
 from app.models.knowledge_ingestion import KnowledgeExtractedBlock as Block
+from app.services.knowledge_intent import CUES, DETAIL_SUFFIX, comparison_query, evidence_bonus, intent, subjects
 from app.services.knowledge_filter import eligible_chunk
 
 
@@ -59,8 +60,19 @@ def _keywords(question):
     return list(dict.fromkeys(w for w in words if w not in stop and len(w) <= 80))[:24]
 
 
+def _definition_patterns(words):
+    """Match explicit definitions and parenthesized acronyms, including in long chunks."""
+    terms = [w for w in words if w not in {"define", "means", "meaning", "please"}]
+    if not 1 <= len(terms) <= 5:
+        return None
+    subject = r"[\s-]+".join(terms)
+    direct = (rf"(\m{subject}\M|\({subject}\))\s+"
+              r"(is (a|an|the)|are (a|an|the)|means|refers to|stands for|consists of|provides)\M")
+    return direct, rf"\({subject}\)"
+
+
 def retrieve(db, question, *, version_id=None, workspace_id=None, vendors=(),
-             domains=(), products=(), limit=3, comparison=None):
+             domains=(), products=(), limit=3, comparison=None, adjacent=False, trace=None):
     """Fuse independent keyword and cosine ranks. Caller checks workspace access."""
     if not 1 <= limit <= 10:
         raise ValueError("Expected 1 to 10 results.")
@@ -74,18 +86,60 @@ def retrieve(db, question, *, version_id=None, workspace_id=None, vendors=(),
     priority = [Chunk.content.regexp_match(comparison, flags="i").desc()] if comparison else []
     candidates, scores = {}, {}
 
-    def add(rows):
+    kind = intent(question)
+    ranks = {}
+
+    def add(rows, channel):
         for rank, row in enumerate(rows, 1):
+            ranks.setdefault(row.id, {})[channel] = rank
             candidates[row.id] = row
             scores[row.id] = scores.get(row.id, 0) + 1 / (60 + rank)
 
+    question = question.removesuffix(DETAIL_SUFFIX)
+    if comparison:
+        question = comparison_query(question)
     words = _keywords(question)
+    terms = subjects(words)
+    definitions = set()
     if words:
         tokens = func.to_tsvector("simple", Chunk.content)
         query = func.to_tsquery("simple", " | ".join(words))
         add(db.execute(base.where(tokens.bool_op("@@")(query)).order_by(
             *priority, func.ts_rank_cd(tokens, query, 32).desc(), Chunk.id
-        ).limit(40)))
+        ).limit(40)), "keyword")
+        patterns = _definition_patterns(words) if kind == "definition" else None
+        if patterns:
+            direct, acronym = (Chunk.content.regexp_match(pattern, flags="i")
+                               for pattern in patterns)
+            matches = db.execute(base.add_columns(direct.label("direct")).where(
+                tokens.bool_op("@@")(query), or_(direct, acronym)
+            ).order_by(direct.desc(), acronym.desc(), Chunk.id).limit(20)).all()
+            definitions.update(row.id for row in matches if row.direct)
+            add(matches, "definition")
+        if comparison and len(terms) == 2:
+            both = func.to_tsquery("simple", " & ".join(terms))
+            add(db.execute(base.where(tokens.bool_op("@@")(both)).order_by(
+                func.length(Chunk.content), Chunk.id
+            ).limit(160)), "paired")
+        if terms and kind in CUES:
+            cues = " | ".join(CUES[kind].split())
+            focused = func.to_tsquery("simple", f"({' | '.join(terms)}) & ({cues})")
+            signals = []
+            if kind == "prerequisites":
+                signals.append(Chunk.content.regexp_match(
+                    r"parameters for|prerequisites|before you begin", flags="i").desc())
+            if kind == "procedure":
+                signals.append(Chunk.content.regexp_match(
+                    rf"\m({'|'.join(terms)}) (create|configure|initialize|install)\M",
+                    flags="i").desc())
+                signals.append(Chunk.content.regexp_match(
+                    r"(create|configure|initialize|install) -[a-z]+|[0-9]+[.] (create|configure|initialize|install)", flags="i").desc())
+            coverage = sum(tokens.bool_op("@@")(func.to_tsquery("simple", term)).cast(Integer)
+                           for term in terms)
+            add(db.execute(base.where(tokens.bool_op("@@")(focused)).order_by(
+                *signals, coverage.desc(),
+                func.ts_rank_cd(tokens, focused, 32).desc(), Chunk.id
+            ).limit(120)), "focused")
 
     vectors = base.join(Embedding, and_(Embedding.chunk_id == Chunk.id,
                                         Embedding.model_name == MODEL))
@@ -98,10 +152,18 @@ def retrieve(db, question, *, version_id=None, workspace_id=None, vendors=(),
         else:
             add(db.execute(vectors.add_columns(distance.label("distance")).order_by(
                 *priority, distance, Chunk.id
-            ).limit(40)))
+            ).limit(40)), "vector")
 
     hits, seen = [], set()
-    for key in sorted(scores, key=lambda k: (-scores[k], k)):
+    ranked = {key: score + (0.035 if key in definitions else 0) + evidence_bonus(kind, terms, candidates[key].content)
+              for key, score in scores.items()}
+    order = sorted(ranked, key=lambda k: (-ranked[k], k))
+    if trace is not None:
+        trace.update(intent=kind, expansion=CUES.get(kind, "") if terms else "",
+                     candidates=[dict(id=str(k), ranks=ranks[k], rrf=scores[k],
+                                      score=ranked[k], page=candidates[k].source_location.get("page_number"))
+                                 for k in order])
+    for key in order:
         row = candidates[key]
         identity = (row.version_id, " ".join(row.content.split()))
         if identity in seen:
@@ -112,4 +174,50 @@ def retrieve(db, question, *, version_id=None, workspace_id=None, vendors=(),
         hits.append(Hit(row.content, source, getattr(row, "distance", None)))
         if len(hits) == limit:
             break
+    if not adjacent or not hits:
+        return hits
+
+    return expand_neighbors(db, hits, scope)
+
+
+def expand_neighbors(db, hits, scope):
+    hits = list(hits)
+    # Follow document order within each selected version. Fetch one chunk on
+    # either side of each anchor, including across extracted-block boundaries.
+    version_ids = {hit.source["version_id"] for hit in hits}
+    ordered = (
+        select(Chunk.id.label("chunk_id"), Block.version_id,
+               func.row_number().over(
+                   partition_by=Block.version_id,
+                   order_by=(Block.sequence, Chunk.start_offset, Chunk.id),
+               ).label("position"))
+        .select_from(Chunk).join(Block)
+        .where(Block.version_id.in_(version_ids), eligible_chunk())
+        .subquery()
+    )
+    anchor_ids = [hit.source["chunk_id"] for hit in hits]
+    anchors = select(ordered.c.version_id, ordered.c.position).where(
+        ordered.c.chunk_id.in_(anchor_ids)
+    ).subquery()
+    neighbors = db.execute(
+        select(Chunk.id, Chunk.content, Block.source_location, Version.version,
+               Version.id.label("version_id"), Document.id.label("document_id"))
+        .select_from(ordered)
+        .join(anchors, and_(ordered.c.version_id == anchors.c.version_id,
+                            ordered.c.position.between(anchors.c.position - 1,
+                                                       anchors.c.position + 1),
+                            ordered.c.position != anchors.c.position))
+        .join(Chunk, Chunk.id == ordered.c.chunk_id).join(Block).join(Version).join(Document)
+        .where(*scope, eligible_chunk())
+        .order_by(ordered.c.version_id, ordered.c.position)
+    ).all()
+    included = {hit.source["chunk_id"] for hit in hits}
+    for row in neighbors:
+        if str(row.id) in included:
+            continue
+        included.add(str(row.id))
+        hits.append(Hit(row.content, dict(
+            row.source_location, version=row.version, version_id=str(row.version_id),
+            document_id=str(row.document_id), chunk_id=str(row.id), adjacent=True,
+        ), None))
     return hits
