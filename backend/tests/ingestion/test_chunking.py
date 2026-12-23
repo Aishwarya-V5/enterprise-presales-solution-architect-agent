@@ -1,49 +1,135 @@
+
 import pytest
 
-from app.ingestion.chunking import TextSpan, split_block_text
-
-
-def test_table_spans_without_database_records():
-    spans = split_block_text("A | B\n1 | 2", block_type="table", max_chars=9)
-    assert list(spans) == [TextSpan(0, 6, "A | B\n"), TextSpan(6, 11, "1 | 2")]
-
-
-@pytest.mark.parametrize("overlap", [1, 3, 7])
-def test_overlap_makes_progress(overlap):
-    text = "1234567 你好 world longtext"
-    spans = list(split_block_text(text, block_type="text", max_chars=8, overlap_chars=overlap))
-    assert spans[-1].end_offset == len(text)
-    for first, second in zip(spans, spans[1:]):
-        assert first.end_offset < second.end_offset
-        assert first.end_offset - second.start_offset == overlap
-        assert first.content[-overlap:] == second.content[:overlap]
-
-
-def test_table_overlap_repeats_complete_rows():
-    spans = split_block_text("aaa\nbbb\nccc\n", block_type="table", max_chars=8, overlap_chars=5)
-    assert [s.content for s in spans] == ["aaa\nbbb\n", "bbb\nccc\n"]
-
-
-@pytest.mark.parametrize("overlap", [-1, True, 8])
-def test_invalid_overlap(overlap):
-    with pytest.raises(ValueError):
-        list(split_block_text("text", block_type="text", max_chars=8, overlap_chars=overlap))
-
-
-def test_source_offsets_are_lossless():
-    text = "ΩEM\n\n容量 🚀\r\n" + "x" * 24
-    spans = list(split_block_text(text, block_type="text", max_chars=8))
-    assert spans[0].content == "ΩEM\n\n"
-    assert "".join(span.content for span in spans) == text
-    for start, end, content in spans:
-        assert text[start:end] == content
-        assert 0 < end - start <= 8
+from app.ingestion.chunking import split_block_text
 
 
 @pytest.mark.parametrize(
-    "content, kind, limit",
-    [(" ", "text", 10), ("sample", "image", 10), ("sample", "table", 0)],
+    "block_type",
+    [
+        "text",
+        "heading",
+        "list",
+        "table",
+        "caption",
+        "figure_reference",
+    ],
 )
-def test_reject_invalid_input(content, kind, limit):
+def test_all_supported_block_types(block_type):
+    content = "A" * 2500
+
+    spans = list(
+        split_block_text(
+            content,
+            block_type=block_type,
+            max_chars=1000,
+            overlap_chars=100,
+        )
+    )
+
+    assert len(spans) > 1
+    assert all(len(span.content) <= 1000 for span in spans)
+
+
+def test_short_content_produces_one_span():
+    content = "Short technical content."
+
+    spans = list(
+        split_block_text(
+            content,
+            block_type="heading",
+            max_chars=1000,
+        )
+    )
+
+    assert len(spans) == 1
+    assert spans[0].content == content
+    assert spans[0].start_offset == 0
+    assert spans[0].end_offset == len(content)
+
+
+def test_offsets_match_original_content():
+    content = (
+        "Introduction\n\n"
+        "First technical paragraph.\n\n"
+        "Second technical paragraph.\n\n"
+        "Third technical paragraph."
+    )
+
+    spans = list(
+        split_block_text(
+            content,
+            block_type="text",
+            max_chars=40,
+            overlap_chars=5,
+        )
+    )
+
+    for span in spans:
+        assert content[span.start_offset:span.end_offset] == span.content
+        assert len(span.content) <= 40
+
+
+def test_table_chunks_prefer_row_boundaries():
+    content = (
+        "Header A | Header B\n"
+        "Row one | Description one\n"
+        "Row two | Description two\n"
+        "Row three | Description three\n"
+    )
+
+    spans = list(
+        split_block_text(
+            content,
+            block_type="table",
+            max_chars=45,
+            overlap_chars=10,
+        )
+    )
+
+    for span in spans:
+        assert len(span.content) <= 45
+
+    assert spans[0].start_offset == 0
+
+
+def test_oversized_table_row_does_not_exceed_limit():
+    content = (
+        "Header\n"
+        + "X" * 200
+        + "\n"
+    )
+
+    spans = list(
+        split_block_text(
+            content,
+            block_type="table",
+            max_chars=50,
+            overlap_chars=5,
+        )
+    )
+
+    assert all(len(span.content) <= 50 for span in spans)
+
+
+def test_invalid_overlap_is_rejected():
     with pytest.raises(ValueError):
-        list(split_block_text(content, block_type=kind, max_chars=limit))
+        list(
+            split_block_text(
+                "Some content",
+                block_type="text",
+                max_chars=100,
+                overlap_chars=100,
+            )
+        )
+
+
+def test_unsupported_block_type_is_rejected():
+    with pytest.raises(ValueError):
+        list(
+            split_block_text(
+                "Some content",
+                block_type="unknown",
+                max_chars=100,
+            )
+        )

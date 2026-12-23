@@ -4,7 +4,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.v1 import auth, users, workspaces, projects, documents
-from app.api.v1 import knowledge_documents
+from app.api.v1 import knowledge_documents, chats
 from app.core.config import settings
 from app.database.session import engine
 
@@ -20,6 +20,7 @@ app.include_router(auth.router, prefix=settings.API_V1_PREFIX)
 app.include_router(users.router, prefix=settings.API_V1_PREFIX)
 app.include_router(workspaces.router, prefix=settings.API_V1_PREFIX)
 app.include_router(knowledge_documents.router, prefix=settings.API_V1_PREFIX)
+app.include_router(chats.router, prefix=settings.API_V1_PREFIX)
 app.include_router(projects.router, prefix=settings.API_V1_PREFIX)
 app.include_router(documents.router, prefix=settings.API_V1_PREFIX)
 

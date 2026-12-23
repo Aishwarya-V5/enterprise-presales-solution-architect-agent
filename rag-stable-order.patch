@@ -1,0 +1,15 @@
+diff --git a/backend/app/services/knowledge_retrieval.py b/backend/app/services/knowledge_retrieval.py
+index dac73a7..472f477 100644
+--- a/backend/app/services/knowledge_retrieval.py
++++ b/backend/app/services/knowledge_retrieval.py
+@@ -221,7 +221,9 @@ def _rank(db, question, *, version_id=None, workspace_id=None, vendors=(),
+                                for pattern in patterns)
+             matches = db.execute(base.add_columns(direct.label("direct")).where(
+                 tokens.bool_op("@@")(query), or_(direct, acronym)
+-            ).order_by(direct.desc(), acronym.desc(), Chunk.id).limit(20)).all()
++            ).order_by(
++                direct.desc(), acronym.desc(), Block.sequence, Chunk.start_offset
++            ).limit(20)).all()
+             definitions.update(row.id for row in matches if row.direct)
+             add(matches, "definition")
+         qualified = _qualified_definition(words) if kind == "definition" else None

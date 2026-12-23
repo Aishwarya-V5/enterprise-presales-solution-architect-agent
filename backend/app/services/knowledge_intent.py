@@ -150,27 +150,128 @@ _DETAIL = re.compile(
 DETAIL_SUFFIX = " Explain in detail."
 
 
+
+_FOLLOW_UP = re.compile(
+    r"^(?:"
+    r"why(?:\s+is|\s+are|\s+does|\s+do|\s+was|\s+were)?|"
+    r"what(?:\s+about|\s+are|\s+is|\s+does|\s+do)?|"
+    r"how(?:\s+does|\s+do|\s+is|\s+are|\s+was|\s+were)?|"
+    r"where|when|which|can\s+it|does\s+it|is\s+it|"
+    r"tell\s+me\s+more|explain\s+further"
+    r")\b",
+    re.I,
+)
+
+_PRONOUN_FOLLOW_UP = re.compile(
+    r"\b(?:it|its|they|them|their|these|those|this|that)\b",
+    re.I,
+)
+
+def _previous_subject(previous: str) -> str | None:
+    """Extract a subject from a previous standalone question."""
+    options = comparison_options(previous)
+
+    if len(options) == 2:
+        return " and ".join(options)
+
+    patterns = (
+        r"\bdefine\s+(.+?)(?:\s+and\s+|\s*$)",
+        r"\bwhat\s+is\s+(.+?)(?:[?.!]|$)",
+        r"\bexplain\s+(.+?)(?:[?.!]|$)",
+        r"\bhow\s+does\s+(.+?)\s+work(?:[?.!]|$)",
+    )
+
+    for pattern in patterns:
+        match = re.search(pattern, previous, re.I)
+        if match:
+            subject = match.group(1).strip(" .?!")
+            if subject:
+                return subject
+
+    return None
+
+
 def resolve_question(question, previous=None):
-    """Resolve explicit elaboration requests without replaying generated content."""
+    """Resolve simple conversational follow-ups without generating evidence."""
+    question = question.strip()
+
     if _DETAIL.fullmatch(question):
         if not previous:
             return None
         return previous.removesuffix(DETAIL_SUFFIX) + DETAIL_SUFFIX
 
-    # Correct only the two comparison instruction words, never technical names.
-    pair = re.search(r"\b(diff[a-z]{4,10})\s+(bet[a-z]{2,7})\s+(?=.+\band\b)", question, re.I)
+    # Preserve the existing comparison typo correction.
+    pair = re.search(
+        r"\b(diff[a-z]{4,10})\s+(bet[a-z]{2,7})\s+(?=.+\band\b)",
+        question,
+        re.I,
+    )
     if (
-        pair and not re.fullmatch(r"differences?\s+between\s+", pair[0], re.I)
+        pair
+        and not re.fullmatch(r"differences?\s+between\s+", pair[0], re.I)
         and SequenceMatcher(None, pair[1].lower(), "difference").ratio() >= .8
         and SequenceMatcher(None, pair[2].lower(), "between").ratio() >= .8
     ):
-        question = question[:pair.start()] + "difference between " + question[pair.end():]
+        question = (
+            question[:pair.start()]
+            + "difference between "
+            + question[pair.end():]
+        )
+
     if comparison_options(question) and not requested_differences(question):
         points = re.search(
-            r"[,;.\s]+(?:mention|give|list|show|in)\s+([1-9]\d{0,2}|" +
-            "|".join(_COUNTS) + r")\s+(?:key\s+)?points?[.?!]*$", question, re.I,
+            r"[,;.\s]+(?:mention|give|list|show|in)\s+([1-9]\d{0,2}|"
+            + "|".join(_COUNTS)
+            + r")\s+(?:key\s+)?points?[.?!]*$",
+            question,
+            re.I,
         )
         if points and re.search(r"\bdifferences?\s+between\b", question, re.I):
-            question = re.sub(r"\bdifferences?\s+between\b", f"{points[1]} differences between",
-                              question[:points.start()], count=1, flags=re.I)
-    return question
+            question = re.sub(
+                r"\bdifferences?\s+between\b",
+                f"{points[1]} differences between",
+                question[:points.start()],
+                count=1,
+                flags=re.I,
+            )
+
+    if not previous:
+        return question
+
+    is_follow_up = (
+        bool(_FOLLOW_UP.match(question))
+        or bool(_PRONOUN_FOLLOW_UP.search(question))
+        or question.lower() in {
+            "why?",
+            "how?",
+            "what about it?",
+            "and?",
+        }
+    )
+
+    if not is_follow_up:
+        return question
+
+    subject = _previous_subject(previous)
+
+    if not subject:
+        return None
+
+    # Replace only standalone pronouns. Do not alter technical product names.
+    resolved = re.sub(
+        r"\bits\b",
+        subject,
+        question,
+        flags=re.I,
+    )
+    resolved = re.sub(
+        r"\bit\b",
+        subject,
+        resolved,
+        flags=re.I,
+    )
+
+    if resolved == question:
+        resolved = f"Regarding {subject}, {question}"
+
+    return resolved

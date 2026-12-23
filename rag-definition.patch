@@ -1,0 +1,61 @@
+diff --git a/backend/app/services/knowledge_retrieval.py b/backend/app/services/knowledge_retrieval.py
+index 5a67c34..dac73a7 100644
+--- a/backend/app/services/knowledge_retrieval.py
++++ b/backend/app/services/knowledge_retrieval.py
+@@ -74,6 +74,21 @@ def _definition_patterns(words):
+     return direct, rf"\({subject}\)"
+ 
+ 
++def _qualified_definition(words):
++    """
++    Define one term of a qualified subject such as "NFS Kerberos".
++
++    Manuals rarely repeat the qualifier in the defining sentence, so any one
++    term may be defined while the passage still has to mention all of them.
++    """
++    terms = [w for w in words if w not in {"define", "means", "meaning", "please"}]
++    if not 2 <= len(terms) <= 3:
++        return None
++    pattern = (rf"\m({'|'.join(terms)})\M\s+"
++               r"(is (a|an|the)|are (a|an|the)|means|refers to|stands for|consists of|provides)\M")
++    return pattern, " & ".join(terms)
++
++
+ _COMPARISON_WORDS = frozenset(
+     "compare comparison contrast differ differs difference differences key main major "
+     "technical point points detail detailed explain mention list show me in and between "
+@@ -209,6 +224,17 @@ def _rank(db, question, *, version_id=None, workspace_id=None, vendors=(),
+             ).order_by(direct.desc(), acronym.desc(), Chunk.id).limit(20)).all()
+             definitions.update(row.id for row in matches if row.direct)
+             add(matches, "definition")
++        qualified = _qualified_definition(words) if kind == "definition" else None
++        if qualified:
++            pattern, every_term = qualified
++            matches = db.execute(base.where(
++                tokens.bool_op("@@")(func.to_tsquery("simple", every_term)),
++                Chunk.content.regexp_match(pattern, flags="i"),
++            ).order_by(func.length(Chunk.content), Chunk.id).limit(5)).all()
++            # An exact phrase definition, when there is one, keeps priority.
++            if not definitions:
++                definitions.update(row.id for row in matches)
++            add(matches, "qualified_definition")
+         if comparison and len(terms) == 2:
+             both = func.to_tsquery("simple", " & ".join(terms))
+             add(db.execute(base.where(tokens.bool_op("@@")(both)).order_by(
+diff --git a/backend/tests/ai/test_knowledge_qualified_definition.py b/backend/tests/ai/test_knowledge_qualified_definition.py
+new file mode 100644
+index 0000000..30752a5
+--- /dev/null
++++ b/backend/tests/ai/test_knowledge_qualified_definition.py
+@@ -0,0 +1,11 @@
++from app.services.knowledge_retrieval import _qualified_definition
++
++
++def test_each_term_may_be_the_one_defined():
++    pattern, every_term = _qualified_definition(["nfs", "kerberos"])
++    assert "(nfs|kerberos)" in pattern and every_term == "nfs & kerberos"
++
++
++def test_single_terms_and_long_questions_are_unaffected():
++    assert _qualified_definition(["kerberos"]) is None
++    assert _qualified_definition(["a", "b", "c", "d"]) is None

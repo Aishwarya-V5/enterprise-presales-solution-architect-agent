@@ -1,6 +1,7 @@
 import pytest
 
 from app.ai.services.knowledge_answer import requested_words
+from app.services import knowledge_query as query
 from app.services.knowledge_intent import DETAIL_SUFFIX
 from app.services.knowledge_query import correct_typos, normalize_request
 
@@ -34,3 +35,25 @@ def test_detail_requests(question):
 
 def test_plain_question_is_unchanged():
     assert normalize_request("what is san?") == "what is san?"
+
+
+def test_model_fixes_short_typos(monkeypatch):
+    monkeypatch.setattr(query, "vocabulary", lambda *a, **k: {"ontap": 9, "used": 9, "for": 9})
+    monkeypatch.setattr(query, "_request",
+                        lambda *a: '{"question": "what is ontap used for?"}')
+    assert query.prepare_question(object(), "wht is ontap usad for?") == "what is ontap?"
+
+
+@pytest.mark.parametrize("reply", [
+    '{"question": "ONTAP is data management software."}',  # answered instead
+    "not json",
+])
+def test_bad_corrections_are_rejected(monkeypatch, reply):
+    monkeypatch.setattr(query, "_request", lambda *a: reply)
+    assert query.model_spelling("wht is ontap usad for?") is None
+
+
+def test_clean_questions_make_no_model_call(monkeypatch):
+    monkeypatch.setattr(query, "vocabulary", lambda *a, **k: {"what": 9, "ontap": 9})
+    monkeypatch.setattr(query, "_request", lambda *a: pytest.fail("unexpected call"))
+    query.prepare_question(object(), "what is ontap?")
