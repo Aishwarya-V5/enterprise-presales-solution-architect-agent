@@ -154,9 +154,17 @@ DETAIL_SUFFIX = " Explain in detail."
 _FOLLOW_UP = re.compile(
     r"^(?:"
     r"why(?:\s+is|\s+are|\s+does|\s+do|\s+was|\s+were)?|"
-    r"what(?:\s+about|\s+are|\s+is|\s+does|\s+do)?|"
-    r"how(?:\s+does|\s+do|\s+is|\s+are|\s+was|\s+were)?|"
-    r"where|when|which|can\s+it|does\s+it|is\s+it|"
+    r"what\s+about|"
+    r"how\s+about|"
+    r"how\s+(?:does|do|is|are|was|were)\s+"
+    r"(?:it|they|this|that|these|those)|"
+    r"where\s+(?:is|are|was|were)\s+"
+    r"(?:it|they|this|that|these|those)|"
+    r"when\s+(?:does|do|is|are|was|were)\s+"
+    r"(?:it|they|this|that|these|those)|"
+    r"which\s+(?:is|are)\s+"
+    r"(?:it|they|this|that|these|those)|"
+    r"can\s+it|does\s+it|is\s+it|"
     r"tell\s+me\s+more|explain\s+further"
     r")\b",
     re.I,
@@ -175,7 +183,7 @@ def _previous_subject(previous: str) -> str | None:
         return " and ".join(options)
 
     patterns = (
-        r"\bdefine\s+(.+?)(?:\s+and\s+|\s*$)",
+        r"\bdefine\s+(.+?)(?:[?.!]|$)",
         r"\bwhat\s+is\s+(.+?)(?:[?.!]|$)",
         r"\bexplain\s+(.+?)(?:[?.!]|$)",
         r"\bhow\s+does\s+(.+?)\s+work(?:[?.!]|$)",
@@ -235,9 +243,6 @@ def resolve_question(question, previous=None):
                 flags=re.I,
             )
 
-    if not previous:
-        return question
-
     is_follow_up = (
         bool(_FOLLOW_UP.match(question))
         or bool(_PRONOUN_FOLLOW_UP.search(question))
@@ -248,6 +253,9 @@ def resolve_question(question, previous=None):
             "and?",
         }
     )
+
+    if not previous:
+        return None if is_follow_up else question
 
     if not is_follow_up:
         return question

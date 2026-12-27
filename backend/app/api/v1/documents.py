@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse
 from app.core.storage import resolve_document_path
 from sqlalchemy.orm import Session
 
-from app.api.v1 import requirement_baselines
+from app.api.v1 import requirement_baselines, solution_designs
 from app.api.v1.upload_validation import validate_document_content
 from app.database.session import get_db
 from app.dependencies.authentication import get_current_user
@@ -90,7 +90,9 @@ import logging
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
+
 router.include_router(requirement_baselines.router)
+router.include_router(solution_designs.router)
 
 
 @router.post(

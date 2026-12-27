@@ -41,6 +41,7 @@ class State(TypedDict, total=False):
     added: bool
 
 
+
 def _build_evidence(row: Hit) -> dict[str, Any]:
     """
     Construct LLM-safe evidence from a retrieved passage.
@@ -73,7 +74,6 @@ def _build_evidence(row: Hit) -> dict[str, Any]:
         heading_path = []
 
     # Only expose approved source-location fields.
-    # Never forward the complete retrieval source dictionary.
     safe_source = {
         key: source[key]
         for key in (
@@ -89,24 +89,22 @@ def _build_evidence(row: Hit) -> dict[str, Any]:
         if source.get(key) is not None
     }
 
+    document_title = extraction_metadata.get("document_title")
+
+    # Never fall back to internal filenames or storage identifiers.
+    if not isinstance(document_title, str) or not document_title.strip():
+        document_title = None
+
     return {
-        # Preserve exact original content for citation validation.
         "content": row.content,
         "text": row.content,
-
-        # Structural context helps the model interpret the passage.
         "block_type": source.get("block_type"),
-        "document_title": (
-            extraction_metadata.get("document_title")
-            or source.get("filename")
-        ),
+        "document_title": document_title,
         "document_type": extraction_metadata.get("document_type"),
         "heading_path": heading_path,
         "heading_level": extraction_metadata.get("heading_level"),
         "section_id": extraction_metadata.get("section_id"),
         "table_context": extraction_metadata.get("table"),
-
-        # Only approved, non-identifying source information.
         "source": safe_source,
     }
 

@@ -1,4 +1,3 @@
-
 from app.models.user import User
 from app.models.refresh_token import RefreshToken
 from app.models.organization import Organization
@@ -18,6 +17,7 @@ from app.models.document_deletion_job import DocumentDeletionJob
 from app.models.document_extracted_block import DocumentExtractedBlock
 from app.models.requirement import Requirement, RequirementEvidence
 from app.models.requirement_baseline import RequirementBaseline
+from app.models.solution_design import SolutionDesign
 from app.models.clarification_question import ClarificationQuestion
 from app.models.clarification_question_evidence import (
     ClarificationQuestionEvidence,
@@ -47,7 +47,8 @@ __all__ = [
     "Requirement",
     "RequirementEvidence",
     "RequirementBaseline",
+    "SolutionDesign",
     "ClarificationQuestion",
     "ClarificationQuestionEvidence",
-    "ClarificationAnswer"
+    "ClarificationAnswer",
 ]
