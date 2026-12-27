@@ -324,10 +324,9 @@ def ask(
                 )
 
             except CitationError:
-                if kind != "definition" and not options:
-                    raise
-
-                # Preserve original passage numbering and evidence.
+                # Retry once for every intent, including procedural answers.
+                # Keep the same passage numbering and source evidence so the
+                # replacement citations are checked against the original hits.
                 draft = grounded_answer(
                     question,
                     passages,

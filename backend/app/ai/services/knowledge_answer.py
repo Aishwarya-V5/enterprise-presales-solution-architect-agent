@@ -483,12 +483,15 @@ def grounded_answer(
             )
         else:
             payload["guide"] = (
-                "The previous citation failed verification. Return only "
-                "the core definition using one complete verbatim sentence "
-                "as both sentence and quote. Copy it exactly including "
-                "punctuation and spaces. Use its passage number, not the "
-                "manual number. If no direct definition exists return "
-                "empty claims."
+                "The previous citation failed verification. Re-answer the "
+                "original question and cover its supported requested parts. "
+                "For each claim, copy a short exact contiguous quote from "
+                "the cited passage and ensure the quote supports the whole "
+                "sentence, including product, version, condition and scope. "
+                "Use the passage number, never a manual number. Do not "
+                "invent facts or shrink a procedure into a definition. "
+                "Omit any unsupported claim; return empty claims if no "
+                "passage supports the question."
             )
 
         prompt = json.dumps(
