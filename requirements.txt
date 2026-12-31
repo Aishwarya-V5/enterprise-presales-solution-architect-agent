@@ -35,7 +35,9 @@ openpyxl
 pandas
 
 # HTTP and retry handling
-httpx
+# DNS-pinned transport compatibility boundary
+httpx==0.29.0
+httpcore==1.0.9
 tenacity
 
 # Logging

@@ -19,6 +19,9 @@ from app.models.requirement import Requirement, RequirementEvidence
 from app.models.requirement_baseline import RequirementBaseline
 from app.models.solution_design import SolutionDesign
 from app.models.oem_product import OEMProduct
+from app.models.oem_product_source import OEMProductSource
+from app.models.oem_discovery_run import OEMDiscoveryRun
+from app.models.oem_product_candidate import OEMProductCandidate
 from app.models.clarification_question import ClarificationQuestion
 from app.models.clarification_question_evidence import (
     ClarificationQuestionEvidence,
@@ -53,4 +56,7 @@ __all__ = [
     "ClarificationQuestionEvidence",
     "ClarificationAnswer",
     "OEMProduct",
+    "OEMProductSource",
+    "OEMDiscoveryRun",
+    "OEMProductCandidate",
 ]

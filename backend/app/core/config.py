@@ -1,5 +1,5 @@
 from functools import lru_cache
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL
 
@@ -22,6 +22,20 @@ class Settings(BaseSettings):
     GEMINI_API_KEY: SecretStr | None = None
     GEMINI_MODEL: str = "gemini-3.8-flash"
     GEMINI_REASSESSMENT_FALLBACK_MODEL: str = "gemini-3.8-flash"
+
+    # External web search configuration
+    TAVILY_API_KEY: SecretStr | None = None
+    TAVILY_BASE_URL: str = "https://api.tavily.com/search"
+    TAVILY_SEARCH_TIMEOUT_SECONDS: float = Field(
+        default=20.0,
+        gt=0,
+        le=60,
+    )
+    TAVILY_MAX_RESULTS: int = Field(
+        default=10,
+        ge=1,
+        le=20,
+    )
 
     # JWT authentication configuration
     JWT_SECRET_KEY: str
