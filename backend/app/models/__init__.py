@@ -18,6 +18,7 @@ from app.models.document_extracted_block import DocumentExtractedBlock
 from app.models.requirement import Requirement, RequirementEvidence
 from app.models.requirement_baseline import RequirementBaseline
 from app.models.solution_design import SolutionDesign
+from app.models.oem_product import OEMProduct
 from app.models.clarification_question import ClarificationQuestion
 from app.models.clarification_question_evidence import (
     ClarificationQuestionEvidence,
@@ -51,4 +52,5 @@ __all__ = [
     "ClarificationQuestion",
     "ClarificationQuestionEvidence",
     "ClarificationAnswer",
+    "OEMProduct",
 ]

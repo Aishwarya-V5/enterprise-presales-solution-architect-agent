@@ -6,7 +6,6 @@ from uuid import UUID
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
 
 from app.ai.graphs.solution_design_graph import run_solution_design_graph
 from app.database.session import SessionLocal

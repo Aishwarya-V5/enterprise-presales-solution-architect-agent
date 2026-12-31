@@ -1,6 +1,6 @@
 
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -21,7 +21,8 @@ from app.models.solution_design import SolutionDesign
 from app.schemas.requirement_reassessment import RequirementReassessmentResult
 from app.schemas.solution_design import SolutionDesignOutput
 from app.services import solution_design_service
-
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 PATH = "/api/v1/documents/{document_id}/solution-designs"
 BASELINE_PATH = "/api/v1/documents/{document_id}/requirement-baselines"
@@ -418,3 +419,54 @@ def test_swagger_contract():
     assert response_schema["$ref"].endswith(
         "/SolutionDesignResponse"
     )
+
+def test_concurrent_generation_allocates_unique_versions(api):
+    _, _, baseline, db, _, _, _ = api
+
+    baseline_id = baseline["baseline_id"]
+    baseline_version = baseline["version"]
+
+    generation_barrier = Barrier(2)
+
+    def generate_design(**kwargs):
+        generation_barrier.wait(timeout=15)
+
+        return build_design(
+            baseline_id=baseline_id,
+            baseline_version=baseline_version,
+        )
+
+    def create_design():
+        return solution_design_service.create_solution_design(
+            baseline_id=UUID(baseline_id),
+        )
+
+    with patch.object(
+        solution_design_service,
+        "run_solution_design_graph",
+        side_effect=generate_design,
+    ):
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [
+                executor.submit(create_design)
+                for _ in range(2)
+            ]
+
+            records = [
+                future.result(timeout=30)
+                for future in futures
+            ]
+
+    versions = sorted(record.version for record in records)
+
+    assert versions == [1, 2]
+
+    db.expire_all()
+
+    stored_versions = db.scalars(
+        select(SolutionDesign.version)
+        .where(SolutionDesign.baseline_id == baseline_id)
+        .order_by(SolutionDesign.version)
+    ).all()
+
+    assert stored_versions == [1, 2]

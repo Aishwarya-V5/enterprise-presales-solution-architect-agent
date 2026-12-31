@@ -2,7 +2,7 @@
 from fastapi import FastAPI, HTTPException, status
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
-
+from app.api.v1 import oem_products
 from app.api.v1 import auth, users, workspaces, projects, documents
 from app.api.v1 import knowledge_documents, chats
 from app.core.config import settings
@@ -23,7 +23,7 @@ app.include_router(knowledge_documents.router, prefix=settings.API_V1_PREFIX)
 app.include_router(chats.router, prefix=settings.API_V1_PREFIX)
 app.include_router(projects.router, prefix=settings.API_V1_PREFIX)
 app.include_router(documents.router, prefix=settings.API_V1_PREFIX)
-
+app.include_router(oem_products.router, prefix=settings.API_V1_PREFIX)
 
 @app.get("/health", tags=["Health"])
 async def health_check() -> dict[str, str]:

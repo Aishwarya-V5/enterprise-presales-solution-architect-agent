@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
 
+    OEM_CATALOG_ADMIN_EMAILS: str = ""
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -47,6 +49,14 @@ class Settings(BaseSettings):
             database=self.POSTGRES_DB,
         )
 
+    @property
+    def oem_catalog_admin_emails(self) -> set[str]:
+        """Return normalized OEM catalogue administrator emails."""
+        return {
+            email.strip().lower()
+            for email in self.OEM_CATALOG_ADMIN_EMAILS.split(",")
+            if email.strip()
+        }
 
 @lru_cache
 def get_settings() -> Settings:
